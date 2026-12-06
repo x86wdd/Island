@@ -484,6 +484,7 @@ export default function Island() {
           transition={spring}
           onUpdate={reportRect}
           onAnimationComplete={reportRect}
+          onPointerDown={(e) => api?.reportClick?.(`${mode}, bouton ${e.button}`)}
           onMouseEnter={() => {
             setHovered(true);
             api?.setHover?.(true);

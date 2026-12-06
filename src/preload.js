@@ -18,6 +18,7 @@ contextBridge.exposeInMainWorld("island", {
   command: (cmd) => ipcRenderer.send("media-command", cmd),
   setIslandRect: (r) => ipcRenderer.send("island-rect", r),
   setHover: (v) => ipcRenderer.send("island-hover", v),
+  reportClick: (info) => ipcRenderer.send("island-click", info),
   onObs: listen("obs"),
   obsCommand: (cmd) => ipcRenderer.send("obs-command", cmd),
   coverSet: (p) => ipcRenderer.invoke("cover-set", p),

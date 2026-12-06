@@ -622,6 +622,14 @@ ipcMain.handle("get-displays", () =>
 
 ipcMain.on("open-settings", () => openSettings());
 
+// Diagnostic : on note dans le journal les premiers clics reçus par l'île
+let clicksLogged = 0;
+ipcMain.on("island-click", (_e, info) => {
+  if (clicksLogged >= 3) return;
+  clicksLogged++;
+  log(`Clic reçu par l'île (${String(info).slice(0, 40)})`);
+});
+
 ipcMain.handle("get-status", () => ({
   notifications: notifications?.status() || "Désactivées",
   logPath: logFile(),
@@ -706,7 +714,9 @@ function createWindow() {
     alwaysOnTop: true,
     skipTaskbar: true,
     hasShadow: false,
-    focusable: false, // ne vole jamais le focus à tes jeux / applis
+    // Pas de "focusable: false" : sous Windows ça peut bloquer les clics (le survol marche
+    // mais les clics n'arrivent pas). La fenêtre s'affiche sans prendre le focus (showInactive).
+    acceptFirstMouse: true,
     type: "toolbar",
     icon: iconPath(),
     webPreferences: {
