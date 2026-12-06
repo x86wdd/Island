@@ -212,6 +212,8 @@ function updateVisibility() {
   const hide = userHidden || (settings.hideInFullscreen && lastSys?.fullscreen);
   if (hide && win.isVisible()) win.hide();
   if (!hide && !win.isVisible()) {
+    lastShape = "";
+    applyShape();
     win.showInactive();
     win.setAlwaysOnTop(true, "screen-saver");
   }
@@ -491,8 +493,32 @@ ipcMain.handle("get-initial", () => ({
 // Deux sources : la position du curseur (marche aussi pendant un glisser-déposer)
 // et le survol signalé par l'interface (marche même si la zone envoyée est en retard).
 // L'état est ré-appliqué toutes les secondes : corrige l'île « survolable mais pas cliquable ».
+// Sous Windows, la fenêtre est découpée à la forme de l'île (setShape) :
+// en dehors, la souris passe à travers nativement ; sur l'île, tout est cliquable.
+// Plus besoin de deviner où est le curseur (cause du bug « survolable mais pas cliquable »).
+const USE_SHAPE = process.platform === "win32";
+let lastShape = "";
+function applyShape() {
+  if (!USE_SHAPE || !win || !islandRect) return;
+  const r = islandRect;
+  const side = Math.max(14, r.pad || 0); // oreilles de l'encoche + ombre
+  const x = Math.max(0, Math.floor(r.x - side));
+  const w = Math.min(WIN_W - x, Math.ceil(r.w + side * 2));
+  const h = Math.min(WIN_H, Math.ceil(r.y + r.h + Math.max(8, r.pad || 0)));
+  const k = `${x}|${w}|${h}`;
+  if (k === lastShape) return;
+  lastShape = k;
+  try {
+    win.setShape([{ x, y: 0, width: w, height: h }]);
+  } catch (e) {
+    log(`Forme de la fenêtre : ${e.message}`);
+  }
+}
 ipcMain.on("island-rect", (_e, r) => {
-  if (r && [r.x, r.y, r.w, r.h].every(Number.isFinite)) islandRect = r;
+  if (r && [r.x, r.y, r.w, r.h].every(Number.isFinite)) {
+    islandRect = r;
+    applyShape();
+  }
 });
 let rendererHover = false;
 ipcMain.on("island-hover", (_e, v) => {
@@ -514,7 +540,7 @@ function cursorInside() {
   );
 }
 function applyMouse(force = false) {
-  if (!win || !win.isVisible()) return;
+  if (USE_SHAPE || !win || !win.isVisible()) return; // Windows : géré par la forme de la fenêtre
   const ignore = !(cursorInside() || (rendererHover && cursorNear()));
   const now = Date.now();
   if (!force && ignore === ignoringMouse && now - lastMouseApply < 1000) return;
@@ -691,7 +717,12 @@ function createWindow() {
   });
 
   placeWindow();
-  win.setIgnoreMouseEvents(true, { forward: true });
+  if (USE_SHAPE) {
+    // Forme de départ (petite encoche au centre) avant que l'interface envoie la vraie
+    win.setShape([{ x: Math.round(WIN_W / 2 - 110), y: 0, width: 220, height: 44 }]);
+  } else {
+    win.setIgnoreMouseEvents(true, { forward: true });
+  }
 
   win.once("ready-to-show", () => {
     updateVisibility();
@@ -848,7 +879,7 @@ if (!app.requestSingleInstanceLock()) {
     createWindow();
     createTray();
     startHelper();
-    watchCursor();
+    if (!USE_SHAPE) watchCursor();
 
     shelf = setupShelf({ getWindows: () => [win], iconPath, log });
     notifications = setupNotifications({

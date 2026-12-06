@@ -331,8 +331,16 @@ export default function Island() {
     const el = islandRef.current;
     if (!el || !api?.setIslandRect) return;
     const r = el.getBoundingClientRect();
-    const rect = { x: Math.round(r.left), y: Math.round(r.top), w: Math.round(r.width), h: Math.round(r.height) };
-    const k = `${rect.x}|${rect.y}|${rect.w}|${rect.h}`;
+    // pad : marge pour l'ombre (plus grande quand l'île est ouverte)
+    const big = el.dataset.mode === "large" || el.dataset.mode === "drop" || el.dataset.mode === "notif" || el.dataset.mode === "shot";
+    const rect = {
+      x: Math.round(r.left),
+      y: Math.round(r.top),
+      w: Math.round(r.width),
+      h: Math.round(r.height),
+      pad: big ? 28 : 10,
+    };
+    const k = `${rect.x}|${rect.y}|${rect.w}|${rect.h}|${rect.pad}`;
     if (k !== lastRect.current) {
       lastRect.current = k;
       api.setIslandRect(rect);
@@ -459,6 +467,7 @@ export default function Island() {
         <motion.div
           ref={islandRef}
           className={`island ${dragging ? "dragging" : ""}`}
+          data-mode={mode}
           style={{ "--accent": accent }}
           initial={false}
           animate={{
