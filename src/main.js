@@ -1,1008 +1,905 @@
+import setupShelf from "./main/shelf";
+import setupNotifications from "./main/notifications";
+import setupScreenshots from "./main/screenshots";
+import setupCovers from "./main/covers";
+import setupObs from "./main/obs";
 "use strict";
-import x11Module from "x11";
+// Island — île façon MacBook pour Windows.
+// Fork allégé de Ripple (https://github.com/TopMyster/Ripple, licence MIT).
 
 const {
   app,
   BrowserWindow,
   screen,
   ipcMain,
-  shell,
   Tray,
   Menu,
   nativeImage,
+  globalShortcut,
+  shell,
+  session,
+  desktopCapturer,
+  safeStorage,
 } = require("electron");
 const path = require("node:path");
-const { createRequire } = require("node:module");
-const fs = require("fs");
+const fs = require("node:fs");
+const readline = require("node:readline");
+const { spawn } = require("node:child_process");
 
-if (process.platform === "linux") {
-  app.commandLine.appendSwitch("enable-transparent-visuals");
-}
-const x11 = process.platform === "linux" ? x11Module : null;
+// Fenêtre invisible qui contient l'île (assez grande pour l'île ouverte agrandie à 125 %)
+const WIN_W = 800;
+const WIN_H = 400;
+
+let win = null;
+let settingsWin = null;
 let tray = null;
-let mainWindow = null;
-let mainWindowReady = false;
-let mainWindowInputShapeReady = false;
-let x11Display = null;
-let x11Shape = null;
-let pendingInputShape = null;
-let inputShapeCheckPending = false;
-let activeDisplayId = null;
-let notchModeEnabled = false;
-let macNotchBridge;
+let helper = null;
+let quitting = false;
+let userHidden = false;
+let lastState = null;
+let lastArt = null;
+let lastSys = null;
+let shelf = null;
+let notifications = null;
+let screenshots = null;
+let covers = null;
+let obs = null;
+let islandRect = null; // zone occupée par l'île dans la fenêtre (envoyée par l'interface)
+let helperReady = false; // les touches volume ne sont interceptées que si le script tourne
 
-const getMacNotchBridge = () => {
-  if (process.platform !== "darwin") return null;
-  if (macNotchBridge !== undefined) return macNotchBridge;
+// ================================================================ Réglages
+const DEFAULTS = {
+  restMode: "still", // forme affichée au repos : still | compact | large | hidden
+  idleDisplay: "time", // quand rien ne joue : time | empty | hidden
+  peekOnTrackChange: true,
+  hideInFullscreen: true,
+  volumeOsd: true,
+  volumeStep: 2,
+  lyricsInCompact: true,
+  realVisualizer: true,
+  blurBackground: true,
+  accentMode: "artwork", // artwork | fixed
+  fixedAccent: "#ff4f8b",
+  scale: 1,
+  animSpeed: "normal", // slow | normal | fast
+  alertOutput: true,
+  alertBattery: true,
+  onlineArtwork: true,
+  lyricsAtRest: true,
+  lyricsWidth: "fixed", // fixed : l'île garde la même taille | fit : elle s'adapte à la phrase
+  notifications: true,
+  notifShowContent: true,
+  notifIgnore: "",
+  notifDuration: 5,
+  callActivity: true,
+  privacyDots: true,
+  screenshotPreview: true,
+  pomoFocus: 25,
+  pomoShort: 5,
+  pomoLong: 15,
+  pomoCycles: 4,
+  pomoAuto: true,
+  focusDnd: true,
+  city: "",
+  shortcuts: { toggle: "Control+Alt+Space", next: "Control+Alt+Right", prev: "Control+Alt+Left" },
+  autoLaunch: false,
+  displayId: null,
+  coversDir: "", // vide = Images\Island Pochettes
+  obsEnabled: false,
+  obsPort: 4455,
+  obsPasswordEnc: "", // mot de passe OBS chiffré par Windows (jamais en clair)
+};
+let settings = structuredClone(DEFAULTS);
+const settingsFile = () => path.join(app.getPath("userData"), "settings.json");
 
+function loadSettings() {
   try {
-    const appRequire = createRequire(path.join(app.getAppPath(), "package.json"));
-    const addonPath = app.isPackaged
-      ? path.join(process.resourcesPath, `mac_notch-${process.arch}.node`)
-      : path.join(app.getAppPath(), "native/mac-notch/prebuilds", `mac_notch-${process.arch}.node`);
-    macNotchBridge = appRequire(addonPath);
-  } catch (error) {
-    macNotchBridge = null;
-    console.error("macOS Notch Mode native bridge is unavailable:", error);
+    const saved = JSON.parse(fs.readFileSync(settingsFile(), "utf8"));
+    settings = { ...structuredClone(DEFAULTS), ...saved, shortcuts: { ...DEFAULTS.shortcuts, ...saved.shortcuts } };
+  } catch {
+    settings = structuredClone(DEFAULTS);
   }
+}
 
-  return macNotchBridge;
-};
-
-const moveWindowToNotch = () => {
-  if (!mainWindow || !notchModeEnabled || process.platform !== "darwin") return;
-  const bridge = getMacNotchBridge();
-  if (bridge) {
-    const topGap = bridge.setWindowTopEdge(mainWindow.getNativeWindowHandle(), true);
-    if (Math.abs(topGap) > 0.5) {
-      console.warn(`Notch Mode native screen-top gap is ${topGap.toFixed(1)} pt`);
-    }
+function saveSettings() {
+  try {
+    fs.writeFileSync(settingsFile(), JSON.stringify(settings, null, 2));
+  } catch (e) {
+    console.error("Réglages non enregistrés :", e);
   }
-};
+  for (const w of [win, settingsWin]) w?.webContents.send("settings", publicSettings());
+  buildTrayMenu();
+}
 
-const showMainWindow = () => {
-  if (!mainWindow || !mainWindowReady) return;
-  if (process.platform === "linux" && !mainWindowInputShapeReady) return;
+// ================================================================ Journal (island.log)
+const logFile = () => path.join(app.getPath("userData"), "island.log");
+function log(message) {
+  const line = `[${new Date().toLocaleString("fr-FR")}] ${message}\n`;
+  console.log(line.trim());
+  try {
+    fs.appendFileSync(logFile(), line);
+  } catch {
+    /* pas grave */
+  }
+}
+function trimLog() {
+  try {
+    if (fs.statSync(logFile()).size > 512 * 1024) fs.writeFileSync(logFile(), "");
+  } catch {
+    /* pas encore de journal */
+  }
+}
 
-  mainWindow.show();
-  mainWindow.setAlwaysOnTop(
-    true,
-    process.platform === "linux" ? "screen-saver" : "pop-up-menu",
-  );
-  mainWindow.focus();
-  moveWindowToNotch();
-};
+// ================================================================ Script Windows
+const helperPath = () =>
+  app.isPackaged
+    ? path.join(process.resourcesPath, "helper.ps1")
+    : path.join(app.getAppPath(), "src", "helper", "helper.ps1");
 
-const applyLinuxInputShape = (rect) => {
-  if (!mainWindow || process.platform !== "linux") return;
+function startHelper() {
+  if (process.platform !== "win32" || quitting) return;
 
-  pendingInputShape = rect;
-  const { x, y, width, height } = rect;
-  // Keep the visual window rectangular and transparent. Changing ShapeBounding
-  // on every animation frame races the compositor and can flash a black edge;
-  // only ShapeInput is needed to let clicks pass through outside the Island.
-  if (!x11Display || !x11Shape) return;
-
-  const windowId = mainWindow.getNativeWindowHandle().readUInt32LE(0);
-  const scaleFactor = Number.isFinite(rect.scaleFactor) && rect.scaleFactor > 0
-    ? rect.scaleFactor
-    : 1;
-  const inputRect = [
-    Math.floor(x * scaleFactor),
-    Math.floor(y * scaleFactor),
-    Math.ceil(width * scaleFactor),
-    Math.ceil(height * scaleFactor),
-  ];
-
-  x11Shape.Rectangles(
-    x11Shape.Op.Set,
-    x11Shape.Kind.Input,
-    windowId,
-    0,
-    0,
-    [inputRect],
-    x11Shape.Ordering.Unsorted,
+  helper = spawn(
+    "powershell.exe",
+    ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", helperPath()],
+    { windowsHide: true, stdio: ["pipe", "pipe", "pipe"] },
   );
 
-  if (mainWindowInputShapeReady || inputShapeCheckPending) return;
-  inputShapeCheckPending = true;
-  x11Shape.GetRectangles(windowId, x11Shape.Kind.Input, (error, result) => {
-    inputShapeCheckPending = false;
-    if (error) {
-      console.error("Failed to read Linux window input shape:", error);
-      return;
-    }
-
-    const actual = result.rectangles?.[0];
-    const bounds = mainWindow?.getBounds();
-    const scale = rect.scaleFactor || 1;
-    if (!actual || !bounds ||
-        actual[2] >= bounds.width * scale || actual[3] >= bounds.height * scale) {
-      console.error("Linux window input shape still covers the full window:", result.rectangles);
-      return;
-    }
-
-    mainWindowInputShapeReady = true;
-    showMainWindow();
-  });
-};
-
-const initializeLinuxInputShape = () => {
-  if (process.platform !== "linux") return;
-
-  x11.createClient((error, display) => {
-    if (error) {
-      console.error("Failed to connect to X11 for input shaping:", error);
-      return;
-    }
-
-    display.client.on("error", (clientError) => {
-      console.error("X11 input-shape connection error:", clientError);
-    });
-    display.client.require("shape", (shapeError, shape) => {
-      if (shapeError) {
-        console.error("X11 Shape extension is unavailable:", shapeError);
-        display.client.terminate();
-        return;
-      }
-
-      x11Display = display;
-      x11Shape = shape;
-      if (pendingInputShape) applyLinuxInputShape(pendingInputShape);
-    });
-  });
-};
-
-const { exec, spawn } = require('child_process');
-
-// --- App discovery providers ---
-
-// Scans Start Menu .lnk files and resolves them to Win32 exe paths.
-// Skips shortcuts targeting explorer.exe (UWP launchers) or WindowsApps.
-function discoverStartMenu() {
-  return new Promise((resolve) => {
-    const script = `
-[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
-$shell   = New-Object -ComObject WScript.Shell
-$dirs    = @("$env:ProgramData\\Microsoft\\Windows\\Start Menu\\Programs","$env:APPDATA\\Microsoft\\Windows\\Start Menu\\Programs")
-$results = [System.Collections.Generic.List[object]]::new()
-foreach ($dir in $dirs) {
-  if (-not (Test-Path $dir)) { continue }
-  Get-ChildItem $dir -Recurse -Filter '*.lnk' -EA SilentlyContinue | ForEach-Object {
+  readline.createInterface({ input: helper.stdout }).on("line", (raw) => {
+    const line = raw.replace(/^﻿/, "").trim();
+    if (!line.startsWith("{")) return;
+    let msg;
     try {
-      $target = $shell.CreateShortcut($_.FullName).TargetPath
-      if ($target -and $target.EndsWith('.exe') -and
-          $target -notlike '*\\\\explorer.exe' -and
-          $target -notmatch 'WindowsApps' -and
-          (Test-Path $target -EA SilentlyContinue)) {
-        $results.Add([PSCustomObject]@{ name = $_.BaseName; type = 'win32'; path = $target })
+      msg = JSON.parse(line);
+    } catch {
+      return;
+    }
+    if (msg.type === "state") {
+      lastState = msg;
+      win?.webContents.send("media-state", msg);
+      onStateArt(msg.track);
+    } else if (msg.type === "art") {
+      onHelperArt(msg);
+    } else if (msg.type === "log") {
+      log(`Script Windows : ${msg.message}`);
+    } else if (msg.type === "sys") {
+      screenshots?.onClipboardSeq(msg.clip);
+      lastSys = msg;
+      if (!helperReady) {
+        helperReady = true;
+        registerShortcuts();
       }
-    } catch {}
+      win?.webContents.send("sys", msg);
+      updateVisibility();
+    } else if (msg.type === "error") {
+      log(`Script Windows (erreur) : ${msg.message}`);
+    }
+  });
+
+  helper.stderr.on("data", (d) => log(`helper.ps1 : ${d.toString().trim()}`));
+  helper.on("exit", (code) => {
+    log(`Script Windows arrêté (code ${code}), relance dans 3 s`);
+    helper = null;
+    helperReady = false;
+    if (!quitting) registerShortcuts();
+    if (!quitting) setTimeout(startHelper, 3000);
+  });
+
+  sendHwnd();
+}
+
+function sendHelper(cmd) {
+  if (helper?.stdin.writable) helper.stdin.write(cmd + "\n");
+}
+
+function sendHwnd() {
+  if (!win || !helper) return;
+  const buf = win.getNativeWindowHandle();
+  const hwnd = buf.length >= 8 ? buf.readBigUInt64LE(0) : BigInt(buf.readUInt32LE(0));
+  sendHelper(`hwnd ${hwnd}`);
+}
+
+const COMMAND_OK =
+  /^(toggle|next|prev|shuffle|repeat|mute|micmute|seek \d{1,10}|vol \d{1,3}|volstep -?\d{1,3}|select [^\r\n]{1,300}|focus [^\r\n]{1,300})$/;
+
+ipcMain.on("media-command", (_e, cmd) => {
+  if (typeof cmd === "string" && COMMAND_OK.test(cmd)) sendHelper(cmd);
+});
+
+// ================================================================ Plein écran
+function updateVisibility() {
+  if (!win) return;
+  const hide = userHidden || (settings.hideInFullscreen && lastSys?.fullscreen);
+  if (hide && win.isVisible()) win.hide();
+  if (!hide && !win.isVisible()) {
+    win.showInactive();
+    win.setAlwaysOnTop(true, "screen-saver");
   }
 }
-@($results) | ConvertTo-Json -Compress -Depth 2
-`;
-    const enc = Buffer.from(script, "utf16le").toString("base64");
-    exec(
-      `powershell -NoProfile -EncodedCommand ${enc}`,
-      { maxBuffer: 5 * 1024 * 1024 },
-      (err, out) => {
-        if (err || !out) return resolve([]);
-        try {
-          const d = JSON.parse(out.trim());
-          resolve(Array.isArray(d) ? d : d ? [d] : []);
-        } catch {
-          resolve([]);
-        }
-      },
+
+// ================================================================ Internet (pochettes, paroles, météo)
+const UA = "Island/1.0 (fork de Ripple, appli perso)";
+const cache = new Map();
+
+async function getJson(url) {
+  const res = await fetch(url, { headers: { "User-Agent": UA } });
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  return res.json();
+}
+
+async function toDataUrl(url) {
+  const res = await fetch(url, { headers: { "User-Agent": UA } });
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  const type = res.headers.get("content-type") || "image/jpeg";
+  return `data:${type};base64,${Buffer.from(await res.arrayBuffer()).toString("base64")}`;
+}
+
+const isBrowser = (id = "") => /chrome|msedge|firefox|308046b0af4a39cb|opera|brave/i.test(id);
+
+// Nettoie les titres YouTube : "Artiste - Titre (Clip Officiel) [HD]" → artiste + titre
+function cleanTrack(track) {
+  let title = track.title || "";
+  let artist = (track.artist || "").replace(/\s*-\s*Topic$/i, "").replace(/VEVO$/i, "").trim();
+  title = title
+    .replace(/\s*[([][^)\]]*(official|officiel|clip|lyric|paroles|audio|video|vidéo|visuali[sz]er|hd|4k|remaster|live|music)[^)\]]*[)\]]/gi, "")
+    .replace(/\s*[|｜].*$/, "")
+    .trim();
+  if (isBrowser(track.source) && / [-–—] /.test(title)) {
+    const [a, ...rest] = title.split(/ [-–—] /);
+    artist = a.trim();
+    title = rest.join(" - ").trim();
+  }
+  const titleNoFeat = title.replace(/\s*\(?(ft\.?|feat\.?|featuring)\s[^)]*\)?/i, "").trim();
+  const mainArtist = artist.split(/\s*(,|&| x | feat\.?| ft\.?)\s*/i)[0];
+  return { title: titleNoFeat || title, artist: mainArtist || artist };
+}
+
+// Recherche stricte : on n'accepte un résultat que si l'artiste ET le titre correspondent,
+// sinon on préfère ne rien afficher plutôt qu'une mauvaise pochette.
+const norm = (t = "") =>
+  t
+    .toLowerCase()
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/\(.*?\)|\[.*?\]/g, " ")
+    .replace(/[^a-z0-9]+/g, " ")
+    .trim();
+const close = (a, b) => {
+  a = norm(a);
+  b = norm(b);
+  return !!a && !!b && (a === b || a.startsWith(b) || b.startsWith(a));
+};
+
+async function findArtworkOnline(track) {
+  const { title, artist } = cleanTrack(track);
+  if (!title || !artist) return "";
+  const q = encodeURIComponent(`${artist} ${title}`);
+  try {
+    const it = await getJson(`https://itunes.apple.com/search?term=${q}&entity=song&limit=15&country=FR`);
+    const hit = (it.results || []).find((r) => close(r.artistName, artist) && close(r.trackName, title));
+    if (hit?.artworkUrl100) {
+      log(`Pochette en ligne (iTunes) : ${hit.artistName} – ${hit.trackName}`);
+      return toDataUrl(hit.artworkUrl100.replace("100x100bb", "600x600bb"));
+    }
+  } catch (e) {
+    log(`iTunes : ${e.message}`);
+  }
+  try {
+    const dq = encodeURIComponent(`artist:"${artist}" track:"${title}"`);
+    const dz = await getJson(`https://api.deezer.com/search?q=${dq}&limit=15`);
+    const hit = (dz.data || []).find((r) => close(r.artist?.name, artist) && close(r.title, title));
+    const url = hit?.album?.cover_xl || hit?.album?.cover_big;
+    if (url) {
+      log(`Pochette en ligne (Deezer) : ${hit.artist.name} – ${hit.title}`);
+      return toDataUrl(url);
+    }
+  } catch (e) {
+    log(`Deezer : ${e.message}`);
+  }
+  log(`Pas de pochette sûre trouvée en ligne pour « ${artist} – ${title} »`);
+  return "";
+}
+
+// Pochette, par ordre de priorité :
+//   1. ton dossier de pochettes perso (pour remplacer ou compléter)
+//   2. celle fournie par Windows (Spotify, navigateur...)
+//   3. celle trouvée en ligne (iTunes, Deezer), seulement si le résultat est sûr
+// Si rien n'est trouvé, le morceau est ajouté à « Pochettes manquantes.txt ».
+const artState = { key: null, local: "", win: "", online: "", onlineFailed: false, track: null };
+
+function emitArt() {
+  const art = artState.local || artState.win || artState.online || "";
+  const missing = !art && artState.onlineFailed;
+  lastArt = {
+    type: "art",
+    key: artState.key,
+    art,
+    missing,
+    expectedName: artState.track && covers ? covers.fileBase(artState.track) : "",
+  };
+  if (missing && artState.track) covers?.markMissing(artState.track);
+  win?.webContents.send("media-art", lastArt);
+}
+
+function resetArt(track) {
+  artState.key = track?.key || null;
+  artState.track = track || null;
+  artState.local = track && covers ? covers.get(track) : "";
+  artState.win = "";
+  artState.online = "";
+  artState.onlineFailed = false;
+  if (artState.local) log(`Pochette perso utilisée : ${covers.fileBase(track)}`);
+}
+
+function onHelperArt(msg) {
+  if (msg.key !== artState.key) {
+    const t = lastState?.track?.key === msg.key ? lastState.track : { key: msg.key, ...splitKey(msg.key) };
+    resetArt(t);
+  }
+  if (msg.art) {
+    if (!artState.win) log(`Pochette fournie par Windows (${msg.key.split("|")[0]})`);
+    artState.win = msg.art;
+  }
+  emitArt();
+}
+
+// "Spotify.exe|Titre|Artiste" → { source, title, artist }
+function splitKey(key) {
+  const [source = "", title = "", artist = ""] = key.split("|");
+  return { source, title, artist };
+}
+
+function onStateArt(track) {
+  if (!track?.key) return;
+  if (track.key !== artState.key) {
+    resetArt(track);
+    emitArt();
+  } else if (!artState.track?.title && track.title) {
+    artState.track = track;
+  }
+  if (artState.local || artState.win || artState.online || artState.onlineFailed) return;
+  const key = track.key;
+  const ck = `art|${key}`;
+  if (!cache.has(ck)) {
+    // On laisse 4 s à Windows pour fournir sa pochette avant de chercher en ligne
+    cache.set(
+      ck,
+      new Promise((r) => setTimeout(r, 4000))
+        .then(() =>
+          artState.key === key && !artState.win && settings.onlineArtwork ? findArtworkOnline(track) : "",
+        )
+        .catch((e) => {
+          log(`Pochette en ligne : ${e.message}`);
+          return "";
+        }),
     );
+  }
+  cache.get(ck).then((art) => {
+    if (artState.key !== key || artState.win || artState.local) return;
+    if (art) {
+      if (artState.online !== art) {
+        artState.online = art;
+        emitArt();
+      }
+    } else if (!artState.onlineFailed) {
+      artState.onlineFailed = true;
+      emitArt();
+    }
   });
 }
 
-// Gets UWP / Store apps via Get-StartApps.
-// UWP entries have AppID in the form PackageFamilyName!AppId (contains '!').
-function discoverUWP() {
-  return new Promise((resolve) => {
-    const script = `
-[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
-$results = [System.Collections.Generic.List[object]]::new()
-Get-StartApps -EA SilentlyContinue | ForEach-Object {
-  if ($_.AppID -match '.+!.+') {
-    $results.Add([PSCustomObject]@{ name = $_.Name; type = 'uwp'; appId = $_.AppID })
+// Le dossier de pochettes a changé (image ajoutée / supprimée)
+function onCoversChanged() {
+  if (!artState.track) return;
+  const local = covers.get(artState.track);
+  if (local !== artState.local) {
+    artState.local = local;
+    if (local) log(`Pochette perso utilisée : ${covers.fileBase(artState.track)}`);
+    emitArt();
   }
 }
-@($results) | ConvertTo-Json -Compress -Depth 2
-`;
-    const enc = Buffer.from(script, "utf16le").toString("base64");
-    exec(
-      `powershell -NoProfile -EncodedCommand ${enc}`,
-      { maxBuffer: 2 * 1024 * 1024 },
-      (err, out) => {
-        if (err || !out) return resolve([]);
-        try {
-          const d = JSON.parse(out.trim());
-          resolve(Array.isArray(d) ? d : d ? [d] : []);
-        } catch {
-          resolve([]);
-        }
-      },
-    );
-  });
+
+function parseLrc(lrc) {
+  const lines = [];
+  for (const row of lrc.split(/\r?\n/)) {
+    const stamps = [...row.matchAll(/\[(\d+):(\d+(?:\.\d+)?)\]/g)];
+    const text = row.replace(/\[[^\]]*\]/g, "").trim();
+    for (const m of stamps) lines.push({ t: Math.round((+m[1] * 60 + +m[2]) * 1000), text });
+  }
+  return lines.sort((a, b) => a.t - b.t);
 }
 
-// Converts provider-specific shapes to { name, launch } and deduplicates.
-// win32: launch = exe path   |   uwp: launch = shell:AppsFolder\\appId
-async function buildCache() {
-  const [startMenu, uwp] = await Promise.all([
-    discoverStartMenu(),
-    discoverUWP(),
-  ]);
-  const seen = new Set();
-  const entries = [];
-  for (const item of [...startMenu, ...uwp]) {
-    if (!item.name || !(item.path || item.appId)) continue;
-    const launch =
-      item.type === "uwp" ? `shell:AppsFolder\\${item.appId}` : item.path;
-    const key = launch.toLowerCase();
-    if (!seen.has(key)) {
-      seen.add(key);
-      entries.push({ name: item.name, launch });
-    }
+async function fetchLyrics(track) {
+  const { title, artist } = cleanTrack(track);
+  const params = new URLSearchParams({ track_name: title, artist_name: artist });
+  let hit = null;
+  try {
+    const p2 = new URLSearchParams(params);
+    if (track.album) p2.set("album_name", track.album);
+    if (track.duration > 0) p2.set("duration", String(Math.round(track.duration / 1000)));
+    hit = await getJson(`https://lrclib.net/api/get?${p2}`);
+  } catch { /* on tente la recherche */ }
+  if (!hit?.syncedLyrics && !hit?.plainLyrics) {
+    try {
+      const list = await getJson(`https://lrclib.net/api/search?${params}`);
+      hit = list.find((x) => x.syncedLyrics) || list.find((x) => x.plainLyrics) || null;
+    } catch { /* pas de paroles */ }
   }
-  return entries.sort((a, b) => a.name.localeCompare(b.name));
-}
-
-// Tokenizes an argument string, correctly handling mid-token quotes.
-// --flag="hello world"  ->  ['--flag=hello world']
-// "quoted arg" --bare   ->  ['quoted arg', '--bare']
-function tokenizeArgs(str) {
-  const args = [];
-  let i = 0;
-  while (i < str.length) {
-    while (i < str.length && /\s/.test(str[i])) i++;
-    if (i >= str.length) break;
-    let token = "";
-    while (i < str.length && !/\s/.test(str[i])) {
-      if (str[i] === '"') {
-        i++;
-        while (i < str.length && str[i] !== '"') token += str[i++];
-        if (i < str.length) i++; // consume closing quote
-      } else {
-        token += str[i++];
-      }
-    }
-    if (token) args.push(token);
-  }
-  return args;
-}
-
-// Parses a Windows command string into { exe, args }.
-// Normalizes forward slashes and expands %ENV_VAR% before splitting.
-function parseCommand(input) {
-  const prepared = input
-    .replace(/\//g, "\\")
-    .replace(/%([^%]+)%/g, (_, v) => process.env[v] || `%${v}%`);
-
-  // Quoted exe path: "C:\path with spaces\app.exe" [args...]
-  const quotedMatch = prepared.match(/^"([^"]+)"(.*)/);
-  if (quotedMatch) {
-    return {
-      exe: quotedMatch[1],
-      args: quotedMatch[2].trim() ? tokenizeArgs(quotedMatch[2].trim()) : [],
-    };
-  }
-
-  // Unquoted path: find exe boundary by known extension so that spaces inside
-  // the path (C:\Program Files\...) don't cause premature splitting.
-  const extMatch = prepared.match(
-    /^(.+?\.(?:exe|cmd|bat|com|ps1))(?:\s+(.*))?$/i,
-  );
-  if (extMatch) {
-    return {
-      exe: extMatch[1],
-      args: extMatch[2] ? tokenizeArgs(extMatch[2]) : [],
-    };
-  }
-
-  // No recognised extension (e.g. cmd, wt) — split on first whitespace.
-  const spaceIdx = prepared.search(/\s/);
-  if (spaceIdx === -1) return { exe: prepared, args: [] };
+  if (!hit) return { synced: [], plain: "" };
   return {
-    exe: prepared.slice(0, spaceIdx),
-    args: tokenizeArgs(prepared.slice(spaceIdx + 1).trim()),
+    synced: hit.syncedLyrics ? parseLrc(hit.syncedLyrics) : [],
+    plain: hit.plainLyrics || "",
+    instrumental: Boolean(hit.instrumental),
   };
 }
 
-// --- Launch abstraction ---
-function launchWindows(input) {
-  const trimmed = input.trim();
+ipcMain.handle("get-lyrics", (_e, track) => {
+  if (!track?.key) return { synced: [], plain: "" };
+  const ck = `lyr|${track.key}`;
+  if (!cache.has(ck)) cache.set(ck, fetchLyrics(track).catch(() => ({ synced: [], plain: "" })));
+  return cache.get(ck);
+});
 
-  // UWP apps and schemes
-  if (trimmed.startsWith("shell:")) {
-    const safe = trimmed.replace(/'/g, "''");
-    exec(
-      `powershell -NoProfile -WindowStyle Hidden -Command "Start-Process '${safe}'"`,
-    );
-    return;
+async function fetchWeather(city) {
+  const geo = await getJson(
+    `https://geocoding-api.open-meteo.com/v1/search?name=${encodeURIComponent(city)}&count=1&language=fr`,
+  );
+  const place = geo.results?.[0];
+  if (!place) return { error: `Ville introuvable : ${city}` };
+  const w = await getJson(
+    `https://api.open-meteo.com/v1/forecast?latitude=${place.latitude}&longitude=${place.longitude}` +
+      "&current=temperature_2m,apparent_temperature,weather_code,wind_speed_10m,is_day" +
+      "&daily=weather_code,temperature_2m_max,temperature_2m_min&timezone=auto&forecast_days=4",
+  );
+  return {
+    city: place.name,
+    current: w.current,
+    daily: (w.daily?.time || []).map((d, i) => ({
+      date: d,
+      code: w.daily.weather_code[i],
+      max: w.daily.temperature_2m_max[i],
+      min: w.daily.temperature_2m_min[i],
+    })),
+  };
+}
+
+ipcMain.handle("get-weather", async () => {
+  const city = (settings.city || "").trim();
+  if (!city) return { error: "no-city" };
+  const ck = `wx|${city.toLowerCase()}`;
+  const hit = cache.get(ck);
+  if (hit && Date.now() - hit.at < 15 * 60 * 1000) return hit.data;
+  try {
+    const data = await fetchWeather(city);
+    cache.set(ck, { at: Date.now(), data });
+    return data;
+  } catch {
+    return { error: "Météo indisponible (pas de connexion ?)" };
   }
+});
 
-  // Paths with slashes (ex: C:\Program Files\App.exe)
-  if (/[\\\/]/.test(trimmed)) {
-    const { exe, args } = parseCommand(trimmed);
+// ================================================================ IPC divers
+ipcMain.handle("get-initial", () => ({
+  state: lastState,
+  art: lastArt,
+  sys: lastSys,
+  obs: obs?.state() || null,
+  settings: publicSettings(),
+}));
 
-    // If no arguments, use native OS approach for best compatibility
-    if (args.length === 0) {
-      if (exe.toLowerCase().endsWith(".url")) {
-        try {
-          const content = fs.readFileSync(exe, "utf8");
-          const m = content.match(/^URL=(.+)$/im);
-          if (m) shell.openExternal(m[1].trim());
-        } catch {}
-        return;
-      }
-      shell.openPath(exe).then((err) => {
-        if (err) exec(`start "" "${exe}"`);
-      });
-      return;
-    }
+// La souris traverse la fenêtre, sauf quand le curseur est sur l'île (ou juste à côté).
+// Deux sources : la position du curseur (marche aussi pendant un glisser-déposer)
+// et le survol signalé par l'interface (marche même si la zone envoyée est en retard).
+// L'état est ré-appliqué toutes les secondes : corrige l'île « survolable mais pas cliquable ».
+ipcMain.on("island-rect", (_e, r) => {
+  if (r && [r.x, r.y, r.w, r.h].every(Number.isFinite)) islandRect = r;
+});
+let rendererHover = false;
+ipcMain.on("island-hover", (_e, v) => {
+  rendererHover = Boolean(v);
+  applyMouse(true);
+});
+let ignoringMouse = true;
+let lastMouseApply = 0;
+function cursorInside() {
+  if (!win || !islandRect) return false;
+  const c = screen.getCursorScreenPoint();
+  const b = win.getBounds();
+  const m = 14;
+  return (
+    c.x >= b.x + islandRect.x - m &&
+    c.x <= b.x + islandRect.x + islandRect.w + m &&
+    c.y >= b.y - 2 &&
+    c.y <= b.y + islandRect.y + islandRect.h + 8
+  );
+}
+function applyMouse(force = false) {
+  if (!win || !win.isVisible()) return;
+  const ignore = !(cursorInside() || (rendererHover && cursorNear()));
+  const now = Date.now();
+  if (!force && ignore === ignoringMouse && now - lastMouseApply < 1000) return;
+  ignoringMouse = ignore;
+  lastMouseApply = now;
+  win.setIgnoreMouseEvents(ignore, { forward: true });
+}
+// Garde-fou : le survol signalé ne compte que si le curseur est encore dans la fenêtre
+function cursorNear() {
+  const c = screen.getCursorScreenPoint();
+  const b = win.getBounds();
+  return c.x >= b.x && c.x <= b.x + b.width && c.y >= b.y && c.y <= b.y + b.height;
+}
+function watchCursor() {
+  setInterval(() => applyMouse(), 60);
+}
 
-    // Arguments provided - spawn exactly to prevent execution escaping vulnerabilities
-    const finalExe = /[\\/]/.test(exe) && !/\.[^\\.]+$/.test(exe) ? exe + ".exe" : exe;
-
-    // cmd / bat scripts must run via cmd.exe
-    if (/\.(cmd|bat)$/i.test(finalExe)) {
-      const child = spawn("cmd.exe", ["/c", finalExe, ...args], {
-        shell: false,
-        detached: true,
-        stdio: "ignore",
-      });
-      child.on("error", () => {});
-      child.unref();
-      return;
-    }
-
-    // powershell scripts
-    if (/\.ps1$/i.test(finalExe)) {
-      const child = spawn(
-        "powershell.exe",
-        ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", finalExe, ...args],
-        { shell: false, detached: true, stdio: "ignore" },
-      );
-      child.on("error", () => {});
-      child.unref();
-      return;
-    }
-
-    const child = spawn(finalExe, args, {
-      shell: false,
-      detached: true,
-      stdio: "ignore",
-    });
-    child.on("error", () => {}); 
-    child.unref();
-    return;
+// Ce que l'interface reçoit : tout sauf le mot de passe OBS
+const publicSettings = () => {
+  const { obsPasswordEnc, ...rest } = settings;
+  return { ...rest, obsPasswordSet: Boolean(obsPasswordEnc) };
+};
+function obsPassword() {
+  if (!settings.obsPasswordEnc) return "";
+  try {
+    return safeStorage.decryptString(Buffer.from(settings.obsPasswordEnc, "base64"));
+  } catch {
+    return "";
   }
+}
+const coversDir = () => settings.coversDir || path.join(app.getPath("pictures"), "Island Pochettes");
 
-  // App Paths or raw executables
-  if (trimmed.includes(" ")) {
-    const safe = trimmed.replace(/'/g, "''");
-    exec(
-      `powershell -NoProfile -WindowStyle Hidden -Command "Start-Process '${safe}'"`,
-    );
+ipcMain.handle("set-settings", (_e, rawPatch) => {
+  if (!rawPatch || typeof rawPatch !== "object") return { settings: publicSettings() };
+  const { obsPassword: pw, obsPasswordSet, obsPasswordEnc, ...patch } = rawPatch;
+  if (typeof pw === "string") {
+    try {
+      patch.obsPasswordEnc = pw ? safeStorage.encryptString(pw).toString("base64") : "";
+    } catch (e) {
+      log(`Mot de passe OBS non chiffré : ${e.message}`);
+    }
+  }
+  const next = { ...settings, ...patch };
+  if (patch.shortcuts) next.shortcuts = { ...settings.shortcuts, ...patch.shortcuts };
+  const prev = settings;
+  settings = next;
+  const errors = registerShortcuts();
+  if (errors.length && patch.shortcuts) {
+    settings = prev; // raccourci refusé : on revient en arrière
+    registerShortcuts();
+  }
+  if ("autoLaunch" in patch) applyAutoLaunch();
+  if ("displayId" in patch) placeWindow();
+  if ("hideInFullscreen" in patch) updateVisibility();
+  applyFeatureSettings();
+  if (["obsEnabled", "obsPort", "obsPasswordEnc"].some((k) => k in patch)) obs?.restart();
+  if ("coversDir" in patch && covers) {
+    covers.rescan();
+    onCoversChanged();
+  }
+  saveSettings();
+  return { settings: publicSettings(), errors };
+});
+
+ipcMain.handle("reset-settings", () => {
+  settings = structuredClone(DEFAULTS);
+  registerShortcuts();
+  applyFeatureSettings();
+  applyAutoLaunch();
+  placeWindow();
+  obs?.restart();
+  saveSettings();
+  return { settings: publicSettings() };
+});
+
+ipcMain.handle("get-displays", () =>
+  screen.getAllDisplays().map((d, i) => ({ id: d.id, label: `Écran ${i + 1} (${d.size.width}×${d.size.height})` })),
+);
+
+ipcMain.on("open-settings", () => openSettings());
+
+ipcMain.handle("get-status", () => ({
+  notifications: notifications?.status() || "Désactivées",
+  logPath: logFile(),
+  coversDir: coversDir(),
+  missingCovers: covers?.missingCount() || 0,
+  obs: obs?.state() || null,
+}));
+ipcMain.on("covers-open", () => shell.openPath(covers ? covers.dir() : coversDir()));
+// Image glissée sur la pochette vide → enregistrée comme pochette du morceau en cours
+ipcMain.handle("cover-set", (_e, p) => {
+  const track = artState.track;
+  if (!covers || !track || typeof p !== "string") return false;
+  try {
+    const ok = covers.save(p, track);
+    if (ok) onCoversChanged();
+    return ok;
+  } catch (e) {
+    log(`Pochette non ajoutée : ${e.message}`);
+    return false;
+  }
+});
+ipcMain.on("obs-command", (_e, cmd) => obs?.command(String(cmd)));
+ipcMain.on("open-log", () => shell.openPath(logFile()));
+
+// Actions sur l'aperçu de capture d'écran
+const shotOk = (p) => typeof p === "string" && screenshots?.isKnown(p) && fs.existsSync(p);
+function shotAction(name, p, fn) {
+  if (!shotOk(p)) {
+    log(`Capture (${name}) refusée : fichier inconnu ou introuvable (${p})`);
+    return 0;
+  }
+  return fn();
+}
+ipcMain.on("shot-open", (_e, p) =>
+  shotAction("ouvrir", p, () => shell.openPath(p).then((err) => err && log(`Ouvrir la capture : ${err}`))),
+);
+ipcMain.on("shot-reveal", (_e, p) => shotAction("dossier", p, () => shell.showItemInFolder(p)));
+ipcMain.handle("shot-shelf", async (_e, p) => shotAction("tiroir", p, () => shelf.add([p])));
+ipcMain.on("shot-drag", (e, p) => shotOk(p) && shelf.startDrag(e.sender, p, ""));
+
+function applyFeatureSettings() {
+  if (settings.notifications) notifications?.start();
+  else notifications?.stop();
+  screenshots?.setEnabled(settings.screenshotPreview);
+}
+
+// ================================================================ Fenêtres
+function targetDisplay() {
+  return (
+    screen.getAllDisplays().find((d) => String(d.id) === String(settings.displayId)) ||
+    screen.getPrimaryDisplay()
+  );
+}
+
+function placeWindow() {
+  if (!win) return;
+  const { x, y, width } = targetDisplay().bounds;
+  win.setBounds({ x: Math.round(x + (width - WIN_W) / 2), y, width: WIN_W, height: WIN_H });
+}
+
+function loadRenderer(w, hash = "") {
+  if (MAIN_WINDOW_VITE_DEV_SERVER_URL) {
+    w.loadURL(MAIN_WINDOW_VITE_DEV_SERVER_URL + (hash ? `#${hash}` : ""));
   } else {
-    exec(`start "" ${trimmed}`);
+    w.loadFile(path.join(__dirname, `../renderer/${MAIN_WINDOW_VITE_NAME}/index.html`), { hash });
   }
 }
 
-ipcMain.handle("set-ignore-mouse-events", (event, ignore, forward) => {
-  if (mainWindow) {
-    // Linux cannot forward mouse movement while events are ignored. Keep the
-    // window interactive there and use its native shape for click-through.
-    if (process.platform === "linux") return;
-    mainWindow.setIgnoreMouseEvents(ignore, { forward: forward || false });
-  }
-});
-
-ipcMain.on("set-window-input-shape", (event, rect) => {
-  if (process.platform !== "linux" || !mainWindow) return;
-
-  const { x, y, width, height } = rect || {};
-  if (![x, y, width, height].every(Number.isFinite) || width <= 0 || height <= 0) {
-    return;
-  }
-
-  try {
-    applyLinuxInputShape(rect);
-  } catch (error) {
-    console.error("Failed to set Linux window input shape:", error);
-  }
-});
-
-// Debug helper: return raw PowerShell output for Windows media retrieval
-ipcMain.handle('debug-get-system-media-raw', async () => {
-  if (process.platform !== 'win32') return { error: 'not-windows' };
-  const psScript = `[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; Add-Type -AssemblyName System.Runtime.WindowsRuntime; $manager = [Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager, Windows.Media.Control, ContentType = WindowsRuntime]::RequestAsync().GetAwaiter().GetResult(); $session = $manager.GetCurrentSession(); if ($session) { $props = $session.TryGetMediaPropertiesAsync().GetAwaiter().GetResult(); $playback = $session.GetPlaybackInfo(); $status = $playback.PlaybackStatus; $thumbnail = $props.Thumbnail; $artwork = ''; if ($thumbnail) { try { $stream = $thumbnail.OpenReadAsync().GetAwaiter().GetResult(); $buffer = New-Object byte[] $stream.Size; $reader = New-Object Windows.Storage.Streams.DataReader $stream; $reader.LoadAsync($stream.Size).GetAwaiter().GetResult() | Out-Null; $reader.ReadBytes($buffer); $artwork = 'data:image/png;base64,' + [Convert]::ToBase64String($buffer); $reader.Close(); $stream.Close(); } catch { } } $info = @{ Title = $props.Title; Artist = $props.Artist; Album = $props.AlbumTitle; Status = $status.ToString().ToLower(); Source = $session.SourceAppUserModelId; Artwork = $artwork }; return $info | ConvertTo-Json -Compress; } return 'null';`;
-  const enc = Buffer.from(psScript, 'utf16le').toString('base64');
-  return new Promise((resolve) => {
-    exec(`powershell -NoProfile -EncodedCommand ${enc}`, { maxBuffer: 10 * 1024 * 1024, encoding: 'utf8' }, (error, stdout) => {
-      resolve({ error: error ? String(error) : null, stdout: stdout ? stdout : null });
-    });
-  });
-});
-
-ipcMain.handle("focus-window", () => {
-  if (mainWindow) {
-    mainWindow.focus();
-  }
-});
-
-ipcMain.handle("open-external", async (event, url) => {
-  await shell.openExternal(url);
-});
-
-ipcMain.handle("launch-app", async (event, appName) => {
-  const platform = process.platform;
-  if (platform === "darwin") {
-    exec(`open -a "${appName}"`);
-  } else if (platform === "win32") {
-    launchWindows(appName);
-  } else {
-    exec(appName);
-  }
-});
-
-ipcMain.handle("build-app-cache", async () => {
-  if (process.platform !== "win32") return;
-  const cacheFile = path.join(app.getPath("userData"), "app-cache.json");
-  try {
-    const entries = await buildCache();
-    fs.writeFileSync(cacheFile, JSON.stringify(entries));
-  } catch {
-    // Silently ignore cache build failures
-  }
-});
-
-ipcMain.handle("search-apps", async (event, query) => {
-  if (process.platform !== "win32" || !query) return [];
-  const cacheFile = path.join(app.getPath("userData"), "app-cache.json");
-  try {
-    if (!fs.existsSync(cacheFile)) return [];
-    const data = JSON.parse(fs.readFileSync(cacheFile, "utf8"));
-    const q = query.toLowerCase();
-    return data
-      .filter((a) => a.name && a.name.toLowerCase().includes(q))
-      .slice(0, 8);
-  } catch {
-    return [];
-  }
-});
-
-ipcMain.handle("get-displays", () => {
-  const displays = screen.getAllDisplays();
-  return displays.map((d) => ({
-    id: d.id,
-    label: d.label || `Display ${d.id}`,
-    bounds: d.bounds,
-  }));
-});
-
-ipcMain.handle("set-display", (event, displayId) => {
-  if (mainWindow) {
-    const displays = screen.getAllDisplays();
-    const targetDisplay =
-      displays.find((d) => d.id.toString() === displayId.toString()) ||
-      screen.getPrimaryDisplay();
-
-    activeDisplayId = targetDisplay.id;
-    const { x, y, width, height } = targetDisplay.bounds;
-    const isLinux = process.platform === "linux";
-
-    mainWindow.setBounds({ x, y, width, height });
-    if (!isLinux) {
-      // Avoid setFullScreen to prevent covering taskbars and causing focus issues
-      // mainWindow.setFullScreen(true);
-    }
-
-    showMainWindow();
-  }
-});
-
-ipcMain.handle("set-notch-mode", (event, enabled) => {
-  if (process.platform !== "darwin") return;
-  notchModeEnabled = Boolean(enabled);
-
-  if (!mainWindow) return;
-  if (notchModeEnabled) {
-    if (!mainWindowReady) mainWindow.show();
-    mainWindow.setAlwaysOnTop(true, "pop-up-menu");
-    mainWindow.focus();
-    moveWindowToNotch();
-    return;
-  }
-
-  const bridge = getMacNotchBridge();
-  if (bridge) bridge.setWindowTopEdge(mainWindow.getNativeWindowHandle(), false);
-  mainWindow.setAlwaysOnTop(true, "pop-up-menu");
-
-  const targetDisplay = screen.getAllDisplays().find(
-    (display) => display.id === activeDisplayId,
-  ) || screen.getPrimaryDisplay();
-  mainWindow.setBounds(targetDisplay.bounds);
-  showMainWindow();
-});
-
-ipcMain.handle("update-window-position", (event, xPerc, yPx) => {});
-
-ipcMain.handle("set-auto-launch", (event, enable) => {
-  if (process.platform === "linux") {
-    const autostartPath = path.join(
-      app.getPath("home"),
-      ".config",
-      "autostart",
-    );
-    const desktopFilePath = path.join(autostartPath, "ripple.desktop");
-
-    try {
-      if (enable) {
-        if (!fs.existsSync(autostartPath)) {
-          fs.mkdirSync(autostartPath, { recursive: true });
-        }
-        const desktopFileContent = `[Desktop Entry]
-Type=Application
-Version=1.0
-Name=Ripple
-Comment=Ripple Desktop Assistant
-Exec="${app.getPath("exe")}"\nIcon=${getIconPath()}
-Terminal=false
-`;
-        fs.writeFileSync(desktopFilePath, desktopFileContent);
-      } else {
-        if (fs.existsSync(desktopFilePath)) {
-          fs.unlinkSync(desktopFilePath);
-        }
-      }
-    } catch (e) {
-      console.error("Failed to set auto-launch on Linux:", e);
-    }
-  } else if (process.platform === "win32") {
-    try {
-      app.setLoginItemSettings({
-        openAtLogin: enable,
-        path: app.getPath("exe"),
-      });
-    } catch (e) {
-      console.error("Failed to set login item settings on Windows:", e);
-    }
-  }
-});
-
-const getIconPath = () => {
-  const ext = "png";
-  if (app.isPackaged) {
-    const resPath = path.join(process.resourcesPath, `icon.${ext}`);
-    const assetsPath = path.join(
-      process.resourcesPath,
-      `assets/icons/icon.${ext}`,
-    );
-
-    if (fs.existsSync(resPath)) return resPath;
-    if (fs.existsSync(assetsPath)) return assetsPath;
-
-    return resPath;
-  }
-  return path.join(__dirname, `../../src/assets/icons/icon.${ext}`);
-};
-
-const createWindow = () => {
-  mainWindowReady = false;
-  mainWindowInputShapeReady = false;
-  const primaryDisplay = screen.getPrimaryDisplay();
-  activeDisplayId = primaryDisplay.id;
-  const { x, y, width, height } = primaryDisplay.bounds;
-  const isLinux = process.platform === "linux";
-  const isWindows = process.platform === "win32";
-  const isMac = process.platform === "darwin";
-
-  const winWidth = width;
-  const winHeight = height;
-  const winX = x;
-  const winY = y;
-
-  const windowType = isWindows ? "toolbar" : "panel";
-
-  mainWindow = new BrowserWindow({
-    width: winWidth,
-    height: winHeight,
-    x: winX,
-    y: winY,
-    backgroundColor: "#00000000",
-    transparent: true,
-    alwaysOnTop: true,
-    resizable: false,
+function createWindow() {
+  win = new BrowserWindow({
+    width: WIN_W,
+    height: WIN_H,
+    show: false,
     frame: false,
-    ...(isWindows ? {} : { thickFrame: false }),
-    hasShadow: false,
+    transparent: true,
+    backgroundColor: "#00000000",
+    resizable: false,
+    movable: false,
+    minimizable: false,
+    maximizable: false,
+    fullscreenable: false,
+    alwaysOnTop: true,
     skipTaskbar: true,
-    icon: getIconPath(),
-    ...(isMac ? { hiddenInMissionControl: true } : {}),
-    ...(windowType ? { type: windowType } : {}),
-    fullscreen: false,
-    visibleOnFullScreen: true,
-    acceptFirstMouse: true,
+    hasShadow: false,
+    focusable: false, // ne vole jamais le focus à tes jeux / applis
+    type: "toolbar",
+    icon: iconPath(),
     webPreferences: {
       preload: path.join(__dirname, "preload.js"),
-      devTools: false,
+      devTools: !app.isPackaged,
+      backgroundThrottling: false,
     },
-    show: !isLinux,
   });
 
-  if (!isLinux) {
-    mainWindow.setIgnoreMouseEvents(true, { forward: true });
-  } else {
-    mainWindow.setIgnoreMouseEvents(false);
+  placeWindow();
+  win.setIgnoreMouseEvents(true, { forward: true });
+
+  win.once("ready-to-show", () => {
+    updateVisibility();
+    sendHwnd();
+  });
+  win.on("closed", () => (win = null));
+  loadRenderer(win);
+}
+
+function openSettings() {
+  if (settingsWin) {
+    settingsWin.show();
+    settingsWin.focus();
+    return;
   }
-
-  const showDelay = isLinux ? 500 : 0;
-
-  mainWindow.once("ready-to-show", () => {
-    setTimeout(() => {
-      mainWindowReady = true;
-      showMainWindow();
-    }, showDelay);
+  settingsWin = new BrowserWindow({
+    width: 560,
+    height: 720,
+    minWidth: 480,
+    minHeight: 500,
+    title: "Réglages — Island",
+    backgroundColor: "#111113",
+    autoHideMenuBar: true,
+    icon: iconPath(),
+    webPreferences: { preload: path.join(__dirname, "preload.js"), devTools: !app.isPackaged },
   });
+  settingsWin.on("closed", () => (settingsWin = null));
+  loadRenderer(settingsWin, "settings");
+}
 
-  setTimeout(() => {
-    if (mainWindow && !mainWindow.isVisible()) {
-      mainWindowReady = true;
-      showMainWindow();
-    }
-  }, 5000);
+// ================================================================ Zone de notification
+function iconPath() {
+  return app.isPackaged
+    ? path.join(process.resourcesPath, "icon.png")
+    : path.join(app.getAppPath(), "src", "assets", "icons", "icon.png");
+}
 
-  mainWindow.on("close", () => {
-    if (process.platform === "darwin" && notchModeEnabled) {
-      const bridge = getMacNotchBridge();
-      if (bridge) bridge.setWindowTopEdge(mainWindow.getNativeWindowHandle(), false);
-    }
-  });
-
-  mainWindow.on("closed", () => {
-    mainWindow = null;
-  });
-
-  try {
-    mainWindow.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
-  } catch (_) {}
-
-  if (!app.isPackaged || process.env.NODE_ENV === "development") {
-    mainWindow.loadURL("http://localhost:5173");
-  } else {
-    const rendererPath = path.join(
-      __dirname,
-      "../renderer/main_window/index.html",
-    );
-    mainWindow.loadFile(rendererPath);
-  }
-};
-
-app.whenReady().then(() => {
-  if (process.platform === "darwin") {
-    app.dock.hide();
-  }
-  initializeLinuxInputShape();
-  createWindow();
-  app.on("activate", () => {
-    if (BrowserWindow.getAllWindows().length === 0) {
-      createWindow();
-    }
-  });
-
-  try {
-    const iconPath = getIconPath();
-    const icon = nativeImage.createFromPath(iconPath);
-    const trayIcon = icon.resize({ width: 16, height: 16 });
-    tray = new Tray(trayIcon);
-    const contextMenu = Menu.buildFromTemplate([
+function buildTrayMenu() {
+  if (!tray) return;
+  tray.setContextMenu(
+    Menu.buildFromTemplate([
       {
-        label: "Show/Hide Ripple",
+        label: "Afficher / masquer l'île",
         click: () => {
-          if (mainWindow) {
-            if (mainWindow.isVisible()) {
-              mainWindow.hide();
-            } else {
-              showMainWindow();
-            }
-          }
+          userHidden = !userHidden;
+          updateVisibility();
+        },
+      },
+      { label: "Réglages…", click: openSettings },
+      { label: "Ouvrir le journal (diagnostic)", click: () => shell.openPath(logFile()) },
+      { type: "separator" },
+      {
+        label: "Paroles dans l'encoche",
+        type: "checkbox",
+        checked: settings.lyricsAtRest || settings.lyricsInCompact,
+        click: (item) => {
+          settings.lyricsAtRest = item.checked;
+          settings.lyricsInCompact = item.checked;
+          saveSettings();
+        },
+      },
+      {
+        label: "Masquer en plein écran",
+        type: "checkbox",
+        checked: settings.hideInFullscreen,
+        click: (item) => {
+          settings.hideInFullscreen = item.checked;
+          updateVisibility();
+          saveSettings();
+        },
+      },
+      {
+        label: "Lancer au démarrage de Windows",
+        type: "checkbox",
+        checked: settings.autoLaunch,
+        click: (item) => {
+          settings.autoLaunch = item.checked;
+          applyAutoLaunch();
+          saveSettings();
         },
       },
       { type: "separator" },
-      {
-        label: "Quit",
-        click: () => {
-          app.quit();
-        },
-      },
-    ]);
-    tray.setToolTip("Ripple");
-    tray.setContextMenu(contextMenu);
+      { label: "Quitter", click: () => app.quit() },
+    ]),
+  );
+}
+
+function createTray() {
+  try {
+    tray = new Tray(nativeImage.createFromPath(iconPath()).resize({ width: 16, height: 16 }));
+    tray.setToolTip("Island");
+    tray.on("click", openSettings);
+    buildTrayMenu();
   } catch (e) {
-    console.error("Failed to create tray:", e);
+    console.error("Icône de notification indisponible :", e);
   }
-});
+}
 
-app.on("before-quit", () => {
-  if (x11Display?.client) x11Display.client.terminate();
-});
+function applyAutoLaunch() {
+  if (process.platform !== "win32" || !app.isPackaged) return;
+  app.setLoginItemSettings({ openAtLogin: settings.autoLaunch, path: app.getPath("exe") });
+}
 
-ipcMain.handle("get-system-media", async () => {
-  return new Promise((resolve) => {
-    const platform = process.platform;
-
-    if (platform === "darwin") {
-      const script = `
-            tell application "System Events"
-                set spotifyRunning to (name of every process) contains "Spotify"
-                set musicRunning to (name of every process) contains "Music"
-            end tell
-            if spotifyRunning then
-                try
-                    tell application "Spotify"
-                        set mediaState to player state as string
-                        set songName to name of current track
-                        set artistName to artist of current track
-                        set albumName to album of current track
-                        try
-                            set artUrl to artwork url of current track
-                        on error
-                            set artUrl to ""
-                        end try
-                    end tell
-                    return "Spotify" & "||" & mediaState & "||" & songName & "||" & artistName & "||" & albumName & "||" & artUrl
-                on error
-                    return "Error"
-                end try
-            else if musicRunning then
-                try
-                    tell application "Music" 
-                        set mediaState to player state as string
-                        set songName to name of current track
-                        set artistName to artist of current track
-                        set albumName to album of current track
-                    end tell
-                    return "Music" & "||" & mediaState & "||" & songName & "||" & artistName & "||" & albumName & "||" & "" 
-                on error
-                    return "Error"
-                end try
-            else
-                return "None"
-            end if
-            `;
-      exec(`osascript -e '${script}'`, (error, stdout) => {
-        if (error) {
-          return resolve(null);
-        }
-        const output = stdout.trim();
-
-        if (!output || output === "None" || output === "Error")
-          return resolve(null);
-
-        const parts = output.split("||");
-        if (parts.length >= 4) {
-          resolve({
-            name: parts[2],
-            artist: parts[3],
-            album: parts[4],
-            artwork_url: parts[5] || null,
-            state: parts[1] === "playing" ? "playing" : "paused",
-            source: parts[0],
-          });
-        } else {
-          resolve(null);
-        }
-      });
-    } else if (platform === "win32") {
-      const psScript = `[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; Add-Type -AssemblyName System.Runtime.WindowsRuntime; $manager = [Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager, Windows.Media.Control, ContentType = WindowsRuntime]::RequestAsync().GetAwaiter().GetResult(); $session = $manager.GetCurrentSession(); if ($session) { $props = $session.TryGetMediaPropertiesAsync().GetAwaiter().GetResult(); $playback = $session.GetPlaybackInfo(); $status = $playback.PlaybackStatus; $thumbnail = $props.Thumbnail; $artwork = ''; if ($thumbnail) { try { $stream = $thumbnail.OpenReadAsync().GetAwaiter().GetResult(); $buffer = New-Object byte[] $stream.Size; $reader = New-Object Windows.Storage.Streams.DataReader $stream; $reader.LoadAsync($stream.Size).GetAwaiter().GetResult() | Out-Null; $reader.ReadBytes($buffer); $artwork = 'data:image/png;base64,' + [Convert]::ToBase64String($buffer); $reader.Close(); $stream.Close(); } catch { } } $info = @{ Title = $props.Title; Artist = $props.Artist; Album = $props.AlbumTitle; Status = $status.ToString().ToLower(); Source = $session.SourceAppUserModelId; Artwork = $artwork }; return $info | ConvertTo-Json -Compress; } return 'null';`;
-
-      // Use EncodedCommand to avoid quoting/escaping issues and increase buffer
-      const enc = Buffer.from(psScript, "utf16le").toString("base64");
-      exec(
-        `powershell -NoProfile -EncodedCommand ${enc}`,
-        { maxBuffer: 10 * 1024 * 1024, encoding: "utf8" },
-        (error, stdout) => {
-          // Debug logging for Windows media retrieval
-          if (error) console.error("get-system-media: PowerShell error:", error);
-          if (stdout) console.debug("get-system-media: raw stdout length:", Buffer.from(stdout || "", "utf8").length);
-
-          if (
-            error ||
-            !stdout ||
-            stdout.trim() === "null" ||
-            stdout.trim() === "'null'"
-          ) {
-            // Fallback: try reading Spotify window title
-            exec(
-              `powershell -NoProfile -Command "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; Get-Process | Where-Object {$_.ProcessName -eq 'Spotify'} | Select-Object MainWindowTitle"`,
-              { encoding: "utf8" },
-              (err, out) => {
-                if (err || !out) {
-                  console.debug("get-system-media: spotify title fallback failed", err, out && out.trim());
-                  return resolve(null);
-                }
-                const title = out
-                  .split("\n")
-                  .find((l) => l.includes("-"))
-                  ?.trim();
-                if (title) {
-                  const [artist, ...songParts] = title.split(" - ");
-                  const song = songParts.join(" - ");
-                  console.debug("get-system-media: parsed spotify title fallback:", { title, artist, song });
-                  resolve({
-                    name: song || title,
-                    artist: artist || "Unknown",
-                    state: "playing",
-                    source: "Spotify",
-                  });
-                } else {
-                  resolve(null);
-                }
-              },
-            );
-            return;
-          }
-
-          try {
-            const data = JSON.parse(stdout);
-            console.debug("get-system-media: parsed data:", data && { Title: data.Title, Artist: data.Artist, Album: data.Album, ArtworkLen: data.Artwork ? data.Artwork.length : 0 });
-            resolve({
-              name: data.Title || "Unknown Title",
-              artist: data.Artist || "Unknown Artist",
-              album: data.Album || "",
-              artwork_url: data.Artwork || null,
-              state: data.Status === "playing" ? "playing" : "paused",
-              source: data.Source || "System",
-            });
-          } catch (e) {
-            console.error("get-system-media: failed to parse PowerShell JSON:", e, stdout && stdout.slice(0, 200));
-            resolve(null);
-          }
-        },
-      );
-    } else if (platform === "linux") {
-      exec(
-        'playerctl metadata --format "{{title}}||{{artist}}||{{album}}||{{status}}"',
-        (err, stdout) => {
-          if (err || !stdout) return resolve(null);
-          const parts = stdout.trim().split("||");
-          resolve({
-            name: parts[0],
-            artist: parts[1],
-            album: parts[2],
-            state: parts[3].toLowerCase(),
-            source: "System",
-          });
-        },
-      );
-    } else {
-      resolve(null);
+// ================================================================ Raccourcis
+// Retourne la liste des raccourcis refusés (déjà utilisés ailleurs ou invalides)
+function registerShortcuts() {
+  globalShortcut.unregisterAll();
+  const errors = [];
+  const reg = (accel, fn, label) => {
+    if (!accel) return;
+    try {
+      if (!globalShortcut.register(accel, fn)) errors.push(label);
+    } catch {
+      errors.push(label);
     }
-  });
-});
+  };
+  reg(settings.shortcuts.toggle, () => sendHelper("toggle"), "toggle");
+  reg(settings.shortcuts.next, () => sendHelper("next"), "next");
+  reg(settings.shortcuts.prev, () => sendHelper("prev"), "prev");
 
-ipcMain.handle("get-bluetooth-status", async () => {
-  return new Promise((resolve) => {
-    const platform = process.platform;
-    if (platform === "darwin") {
-      exec("system_profiler SPBluetoothDataType -json", (error, stdout) => {
-        if (error) return resolve(false);
-        try {
-          const data = JSON.parse(stdout);
-          const bluetoothData = data.SPBluetoothDataType[0];
-          const hasConnectedDevices =
-            bluetoothData.device_connected &&
-            bluetoothData.device_connected.length > 0;
-          resolve(hasConnectedDevices);
-        } catch (e) {
-          resolve(false);
-        }
-      });
-    } else if (platform === "win32") {
-      const psScript = `@(Get-PnpDevice -Class Bluetooth -ErrorAction SilentlyContinue | Where-Object { $_.Status -eq 'OK' -and $_.Present -eq $true -and $_.InstanceId -match 'BTHENUM' }).Count -gt 0`;
-      exec(`powershell -NoProfile -Command "${psScript}"`, (error, stdout) => {
-        if (error) return resolve(false);
-        resolve(stdout.trim().toLowerCase() === "true");
-      });
-    } else if (platform === "linux") {
-      exec("bluetoothctl devices Connected", (error, stdout) => {
-        if (error) return resolve(false);
-        resolve(stdout.trim().length > 0);
-      });
-    } else {
-      resolve(false);
-    }
-  });
-});
-
-ipcMain.handle("get-camera-status", async () => {
-  return new Promise((resolve) => {
-    const platform = process.platform;
-    if (platform === "darwin") {
-      exec('ioreg -l | grep -E "FrontCameraActive|FrontCameraStreaming"', (error, stdout) => {
-        resolve(stdout ? stdout.includes('= Yes') : false);
-      });
-    } else if (platform === "win32") {
-      const psScript = `
-        $inUse = $false
-        $keys = Get-ChildItem -Path "HKCU:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\CapabilityAccessManager\\ConsentStore\\webcam" -Recurse -ErrorAction SilentlyContinue
-        foreach ($key in $keys) {
-            $val = Get-ItemProperty -Path $key.PSPath -Name "LastUsedTimeStop" -ErrorAction SilentlyContinue
-            if ($val -and $val.LastUsedTimeStop -eq 0) {
-                $inUse = $true
-                break
-            }
-        }
-        $inUse
-      `;
-      exec(`powershell -NoProfile -Command "${psScript}"`, (error, stdout) => {
-        if (error) return resolve(false);
-        resolve(stdout.trim().toLowerCase() === "true");
-      });
-    } else if (platform === "linux") {
-      exec("fuser /dev/video* 2>/dev/null", (error, stdout) => {
-        resolve(stdout.trim().length > 0);
-      });
-    } else {
-      resolve(false);
-    }
-  });
-});
-
-ipcMain.handle("get-microphone-status", async () => {
-  return new Promise((resolve) => {
-    const platform = process.platform;
-    if (platform === "darwin") {
-      exec('ioreg -l | grep -E "IOAudioStreamActive|IOAudioEngine|IOAudioStream" | grep -i "Yes"', (error, stdout) => {
-        resolve(stdout ? stdout.trim().length > 0 : false);
-      });
-    } else if (platform === "win32") {
-      const psScript = `@(Get-ChildItem -Path "HKCU:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\CapabilityAccessManager\\ConsentStore\\microphone" -Recurse -ErrorAction SilentlyContinue | ForEach-Object { Get-ItemProperty -Path $_.PSPath -Name "LastUsedTimeStop" -ErrorAction SilentlyContinue } | Where-Object { $_ -and $_.LastUsedTimeStop -eq 0 }).Count -gt 0`;
-      exec(`powershell -NoProfile -Command "${psScript}"`, (error, stdout) => {
-        if (error) return resolve(false);
-        resolve(stdout.trim().toLowerCase() === "true");
-      });
-    } else if (platform === "linux") {
-      exec("pactl list source-outputs | grep -q 'Source #'", (error) => {
-        resolve(!error);
-      });
-    } else {
-      resolve(false);
-    }
-  });
-});
-
-app.on("window-all-closed", () => {
-  if (process.platform === "linux" && !tray) {
-    app.quit();
+  // Touches volume du clavier : on les intercepte pour afficher le volume dans l'île
+  // à la place de l'indicateur de Windows.
+  if (settings.volumeOsd && helperReady) {
+    const step = Math.max(1, Math.min(10, Number(settings.volumeStep) || 2));
+    reg("VolumeUp", () => sendHelper(`volstep ${step}`), "volume");
+    reg("VolumeDown", () => sendHelper(`volstep -${step}`), "volume");
+    reg("VolumeMute", () => sendHelper("mute"), "volume");
   }
-});
+  return errors;
+}
 
-// System Media Controls Handler
-ipcMain.handle("control-system-media", async (event, command) => {
-  const platform = process.platform;
-  if (platform === "darwin") {
-    const script = `
-        tell application "System Events"
-            set spotifyRunning to (name of every process) contains "Spotify"
-            set musicRunning to (name of every process) contains "Music"
-        end tell
-        if spotifyRunning then
-            tell application "Spotify" to ${command} track
-        else if musicRunning then
-            tell application "Music" to ${command} track
-        end if
-        `;
-    exec(`osascript -e '${script}'`);
-  } else if (platform === "linux") {
-    let cmd = command;
-    if (command === "playpause") cmd = "play-pause";
-    exec(`playerctl ${cmd}`);
-  }
-});
+// ================================================================ Démarrage
+if (!app.requestSingleInstanceLock()) {
+  app.quit();
+} else {
+  app.on("second-instance", openSettings);
+
+  app.whenReady().then(() => {
+    loadSettings();
+    trimLog();
+    log(`Démarrage d'Island ${app.getVersion()} (Electron ${process.versions.electron})`);
+
+    // Capture du son de Windows pour les ondes qui réagissent à la musique
+    session.defaultSession.setDisplayMediaRequestHandler(
+      (_req, callback) => {
+        desktopCapturer
+          .getSources({ types: ["screen"] })
+          .then((sources) => callback({ video: sources[0], audio: "loopback" }))
+          .catch(() => callback({}));
+      },
+      { useSystemPicker: false },
+    );
+
+    createWindow();
+    createTray();
+    startHelper();
+    watchCursor();
+
+    shelf = setupShelf({ getWindows: () => [win], iconPath, log });
+    notifications = setupNotifications({
+      log,
+      onNotification: (n) => {
+        const ignored = (settings.notifIgnore || "")
+          .split(",")
+          .map((x) => x.trim().toLowerCase())
+          .filter(Boolean);
+        if (ignored.some((x) => n.app.toLowerCase().includes(x))) return;
+        win?.webContents.send("notification", n);
+      },
+    });
+    screenshots = setupScreenshots({ log, onShot: (shot) => win?.webContents.send("screenshot", shot) });
+    covers = setupCovers({ getDir: coversDir, names: cleanTrack, log, onChange: onCoversChanged });
+    obs = setupObs({
+      getSettings: () => ({ ...settings, obsPassword: obsPassword() }),
+      log,
+      onState: (st) => {
+        for (const w of [win, settingsWin]) w?.webContents.send("obs", st);
+      },
+    });
+    obs.restart();
+    onCoversChanged(); // pochette perso pour le morceau déjà en cours
+    applyFeatureSettings();
+    registerShortcuts();
+    applyAutoLaunch();
+
+    const refresh = () => {
+      placeWindow();
+      buildTrayMenu();
+    };
+    screen.on("display-added", refresh);
+    screen.on("display-removed", refresh);
+    screen.on("display-metrics-changed", refresh);
+  });
+
+  app.on("before-quit", () => {
+    quitting = true;
+    notifications?.stop();
+    globalShortcut.unregisterAll();
+    try {
+      helper?.stdin.end();
+      helper?.kill();
+    } catch {
+      /* déjà fermé */
+    }
+  });
+
+  app.on("window-all-closed", () => {
+    /* l'appli reste dans la zone de notification */
+  });
+}
+

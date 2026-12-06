@@ -1,25 +1,47 @@
-const { contextBridge, ipcRenderer } = require('electron');
+const { contextBridge, ipcRenderer, webUtils } = require("electron");
 
-contextBridge.exposeInMainWorld('electronAPI', {
-  setIgnoreMouseEvents: (ignore, forward) => {
-    ipcRenderer.invoke('set-ignore-mouse-events', ignore, forward);
-  },
-  setWindowInputShape: (rect) => ipcRenderer.send('set-window-input-shape', rect),
-  getSystemMedia: () => ipcRenderer.invoke('get-system-media'),
-  debugGetSystemMediaRaw: () => ipcRenderer.invoke('debug-get-system-media-raw'),
-  getBluetoothStatus: () => ipcRenderer.invoke('get-bluetooth-status'),
-  getCameraStatus: () => ipcRenderer.invoke('get-camera-status'),
-  getMicrophoneStatus: () => ipcRenderer.invoke('get-microphone-status'),
-  controlSystemMedia: (command) => ipcRenderer.invoke('control-system-media', command),
-  openExternal: (url) => ipcRenderer.invoke('open-external', url),
-  launchApp: (appName) => ipcRenderer.invoke('launch-app', appName),
-  buildAppCache: () => ipcRenderer.invoke('build-app-cache'),
-  searchApps: (query) => ipcRenderer.invoke('search-apps', query),
-  getDisplays: () => ipcRenderer.invoke('get-displays'),
-  setDisplay: (displayId) => ipcRenderer.invoke('set-display', displayId),
-  setNotchMode: (enabled) => ipcRenderer.invoke('set-notch-mode', enabled),
-  updateWindowPosition: (xPerc, yPx) => ipcRenderer.invoke('update-window-position', xPerc, yPx),
-  setAutoLaunch: (enable) => process.platform !== 'darwin' ? ipcRenderer.invoke('set-auto-launch', enable) : Promise.resolve(),
-  focusWindow: () => ipcRenderer.invoke('focus-window'),
-  platform: process.platform
+const listen = (channel) => (cb) => {
+  const handler = (_e, msg) => cb(msg);
+  ipcRenderer.on(channel, handler);
+  return () => ipcRenderer.removeListener(channel, handler);
+};
+
+contextBridge.exposeInMainWorld("island", {
+  getInitial: () => ipcRenderer.invoke("get-initial"),
+  onState: listen("media-state"),
+  onArt: listen("media-art"),
+  onSys: listen("sys"),
+  onSettings: listen("settings"),
+  onShelf: listen("shelf"),
+  onNotification: listen("notification"),
+  onScreenshot: listen("screenshot"),
+  command: (cmd) => ipcRenderer.send("media-command", cmd),
+  setIslandRect: (r) => ipcRenderer.send("island-rect", r),
+  setHover: (v) => ipcRenderer.send("island-hover", v),
+  onObs: listen("obs"),
+  obsCommand: (cmd) => ipcRenderer.send("obs-command", cmd),
+  coverSet: (p) => ipcRenderer.invoke("cover-set", p),
+  coversOpen: () => ipcRenderer.send("covers-open"),
+  getLyrics: (track) => ipcRenderer.invoke("get-lyrics", track),
+  getWeather: () => ipcRenderer.invoke("get-weather"),
+  setSettings: (patch) => ipcRenderer.invoke("set-settings", patch),
+  resetSettings: () => ipcRenderer.invoke("reset-settings"),
+  getDisplays: () => ipcRenderer.invoke("get-displays"),
+  getStatus: () => ipcRenderer.invoke("get-status"),
+  openSettings: () => ipcRenderer.send("open-settings"),
+  openLog: () => ipcRenderer.send("open-log"),
+  // Tiroir
+  pathForFile: (file) => webUtils.getPathForFile(file),
+  shelfGet: () => ipcRenderer.invoke("shelf-get"),
+  shelfAdd: (paths) => ipcRenderer.invoke("shelf-add", paths),
+  shelfRemove: (id) => ipcRenderer.send("shelf-remove", id),
+  shelfClear: () => ipcRenderer.send("shelf-clear"),
+  shelfOpen: (id) => ipcRenderer.send("shelf-open", id),
+  shelfReveal: (id) => ipcRenderer.send("shelf-reveal", id),
+  shelfDrag: (id) => ipcRenderer.send("shelf-drag", id),
+  // Captures
+  shotOpen: (p) => ipcRenderer.send("shot-open", p),
+  shotReveal: (p) => ipcRenderer.send("shot-reveal", p),
+  shotShelf: (p) => ipcRenderer.invoke("shot-shelf", p),
+  shotDrag: (p) => ipcRenderer.send("shot-drag", p),
 });

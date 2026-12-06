@@ -1,168 +1,47 @@
-# Ripple
+# Island
 
-**Dynamic Island, but for everyone**
+Une île musique façon MacBook, collée en haut de l'écran Windows.
+Fork allégé de [Ripple](https://github.com/TopMyster/Ripple) (licence MIT, © Piko Can Fly) :
+on a gardé uniquement la musique et refait l'île.
 
-Ripple is a cross-platform desktop application that recreates Apple's Dynamic Island experience on Windows, Linux, and macOS. It's a notification hub, widget system, and smart assistant that stays out of your way until you need it.
+## Lancer
 
-<div align="center">
+1. Installer **Node.js LTS** (https://nodejs.org) si ce n'est pas déjà fait.
+2. Double-cliquer sur **`LANCER.bat`**. La première fois, il installe les dépendances (1 à 2 minutes).
 
-[![Discord](https://img.shields.io/badge/Discord-Join%20Us-5865F2)](https://discord.gg/a2xzVkxFVg)
-[![License](https://img.shields.io/badge/License-MIT-green)](LICENSE)
-[![Version](https://img.shields.io/badge/Version-3.3.0-blue)](package.json)
+Pour créer une version installable : **`CREER-EXE.bat`** → le zip se trouve dans `out\make\zip\win32\x64\`.
+Dézippe-le où tu veux et lance `island.exe`.
 
-https://github.com/user-attachments/assets/a7b9ed8a-97b5-4603-bad7-6f4c4bef1f5d
+## Utilisation
 
-</div>
+- **Survol** : version compacte. **Clic** : île ouverte avec 4 onglets (Musique, Paroles, Minuteur, Météo) et la roue des réglages.
+- **Molette** sur l'île : volume. **Glisser à deux doigts** (ou **Maj + molette**) : morceau suivant / précédent.
+- **Touches volume du clavier** : le volume s'affiche dans l'île à la place de l'indicateur de Windows.
+- **Plusieurs sources** (Spotify + YouTube…) : clique sur une pastille pour la piloter, même en pause.
+- **Nom de l'appli** sous l'artiste : ramène cette appli au premier plan.
+- **Aléatoire / boucle** : grisés si l'appli ne les transmet pas à Windows.
+- **Alertes** : volume, casque connecté, charge et batterie faible (portable), fin du minuteur.
+- L'île se **cache toute seule en plein écran** (jeux, vidéos).
+- **Raccourcis** par défaut : `Ctrl+Alt+Espace`, `Ctrl+Alt+→`, `Ctrl+Alt+←` (modifiables).
+- **Réglages** : clic sur l'icône près de l'horloge, ou la roue dans l'île ouverte.
 
----
+## Nouveautés
 
-## Features
+- **Paroles** : visibles dans l'encoche sans survoler (elle s'élargit), sur 2 lignes si la phrase est longue.
+- **Tiroir** : glisse un fichier sur l'île pour le garder, reprends-le depuis l'onglet Tiroir (glisser vers l'extérieur, ouvrir, afficher dans le dossier).
+- **Notifications** Discord, WhatsApp, mails… dans l'île (clic = ouvrir l'appli).
+- **Appel en cours** (Discord, Teams…) : durée + bouton pour couper le micro.
+- **Points caméra / micro** : vert = caméra, orange = micro.
+- **Captures d'écran** : aperçu à glisser, ouvrir ou mettre dans le tiroir.
+- **Pomodoro** dans l'onglet Minuteur, avec « ne pas déranger » pendant la concentration.
+- **Enregistrement OBS** : REC + durée dans l'encoche, pause / arrêt depuis l'île (Réglages → Enregistrement d'écran).
+- **Pochettes perso** : dossier `Images\Island Pochettes`. Les morceaux sans pochette sont listés dans « Pochettes manquantes.txt » ; ajoute « Artiste - Titre.jpg » ou glisse l'image sur la pochette vide de l'île ouverte.
+- **Journal de diagnostic** : `%APPDATA%\Island\island.log` (Réglages → Général, ou clic droit sur l'icône).
 
-### Core Functionality
-- **Multi-Monitor & Desktop Support** — Island syncs seamlessly across all desktops and monitors
-- **Media Controls** — Now playing preview with playback controls for your music
-- **Customizable Themes** — Multiple themes including Win95, SleekBlack, and more
-- **Quick Apps** — One-click access to 4 apps of your choice
-- **Keyboard Shortcuts** — Quick navigation with Ctrl + number shortcuts
+## Structure
 
-### Information & Alerts
-- **Weather Display** — Real-time weather information
-- **Battery Alerts** — Charging status and low battery notifications
-- **Bluetooth Alerts** — Get notified when devices connect/disconnect
-
-### Smart Features
-- **AI Ask Feature** — Integrated AI assistant powered by Groq
-- **Browser Search** — Quick search integration
-- **Clipboard Manager** — Access your clipboard history
-- **Tasks List** — Built-in task management
-
----
-
-## Quick Start
-
-### Installation
-
-Download the latest release for your platform:
-- **Windows**: `.exe` installer
-- **macOS**: `.dmg` package (Intel & Apple Silicon supported)
-- **Linux**: `.deb` or `.rpm` packages
-
-[Download Latest Release](https://github.com/TopMyster/Ripple/releases)
-
-### First Run
-1. Install and launch Ripple
-2. The Island will appear on your screen
-3. **Click** the Island to open Large Mode
-4. **Hover** over it to see Quick Mode
-5. Visit **Settings** (last tab) to customize everything
-
----
-
-## How to Use
-
-### The Three Modes
-
-**Still Mode** — The default idle state
-- Compact display
-- Minimal visual footprint
-- Ready to expand on interaction
-
-**Quick Mode** — Hover over the Island
-- See current time, weather, and battery status
-- If music is playing, view now-playing info
-- Hover playback controls for music
-
-**Large Mode** — Click the Island
-- Full interface with all tabs
-- Switch tabs with arrow keys or mouse scroll
-- Access all features and settings
-- Default view for focused work
-
-### Using Tabs
-- **Arrow Keys** — Navigate between tabs
-- **Mouse Wheel** — Scroll horizontally between tabs
-- **Ctrl + Number** — Jump to a specific tab
-
-
----
-
-## Build & Development
-
-### Prerequisites
-- **Node.js** 16+ and npm
-- Platform-specific build tools:
-  - **Windows**: Visual Studio Build Tools
-  - **macOS**: Xcode Command Line Tools
-  - **Linux**: Build essentials (`build-essential` on Ubuntu/Debian)
-
-### Development Setup
-
-```bash
-# Clone the repository
-git clone https://github.com/TopMyster/Ripple.git
-cd Ripple
-
-# Install dependencies
-npm install
-
-# Start development server
-npm start
-```
-
-The development server will launch Ripple with hot reload enabled. Press `Ctrl+R` (or `Cmd+R` on macOS) to refresh the app.
-
-#### Build for Current OS
-```bash
-npm run make
-```
-
-#### Build for Specific Platforms
-
-**Windows (x64)**
-```bash
-npm run make -- --platform=win32 --arch=x64
-```
-
-**Linux (x64)**
-```bash
-npm run make -- --platform=linux --arch=x64
-```
-
-**macOS (Apple Silicon)**
-```bash
-npm run make -- --platform=darwin --arch=arm64
-```
-
-**macOS (Intel)**
-```bash
-npm run make -- --platform=darwin --arch=x64
-```
-
-> **Linux Note**: Building Linux packages requires `dpkg`, `fakeroot`, and `rpm`:
-> ```bash
-> sudo apt-get install dpkg fakeroot rpm
-> ```
-
-**Output**: Compiled binaries are found in `out/make/`
-
----
-
-## Contributing
-
-We welcome contributions!:
-- Bug reports and fixes
-- New features and improvements
-- Documentation updates
-- Theme designs
-- Ideas and suggestions
-
-Please check [CONTRIBUTING.md](CONTRIBUTING.md) for guidelines.
-
----
-
-## License
-
-Ripple is open source and available under the [MIT License](LICENSE).
-
----
-
+- `src/main.js` : fenêtres, icône, raccourcis, pochettes en ligne, paroles (LRCLIB), météo (Open-Meteo).
+- `src/main/` : tiroir, notifications Windows, captures d'écran.
+- `src/helper/helper.ps1` : un seul PowerShell qui suit la musique, le volume, la sortie audio et le plein écran.
+- `src/Island.jsx`, `src/island/`, `src/ui.jsx`, `src/hooks.js`, `src/lib.js`, `src/App.css` : l'île.
+- `src/Settings.jsx`, `src/Settings.css` : la fenêtre de réglages.
