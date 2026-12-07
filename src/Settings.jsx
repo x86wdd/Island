@@ -230,6 +230,20 @@ export default function Settings() {
           <Toggle value={settings.onlineArtwork} onChange={(v) => set({ onlineArtwork: v })} />
         </Row>
         <Row
+          label="Pochettes déjà téléchargées"
+          hint={`${status?.cachedCovers ?? 0} en cache · affichées tout de suite les fois suivantes`}
+        >
+          <button
+            className="secondary"
+            onClick={async () => {
+              await api?.artCacheClear?.();
+              api?.getStatus?.().then(setStatus);
+            }}
+          >
+            Vider le cache
+          </button>
+        </Row>
+        <Row
           label="Dossier de pochettes perso"
           hint={`${coversDir || "…"}${status?.missingCovers ? ` · ${status.missingCovers} manquante(s)` : ""}`}
         >

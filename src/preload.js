@@ -23,6 +23,7 @@ contextBridge.exposeInMainWorld("island", {
   obsCommand: (cmd) => ipcRenderer.send("obs-command", cmd),
   coverSet: (p) => ipcRenderer.invoke("cover-set", p),
   coversOpen: () => ipcRenderer.send("covers-open"),
+  artCacheClear: () => ipcRenderer.invoke("art-cache-clear"),
   getLyrics: (track) => ipcRenderer.invoke("get-lyrics", track),
   getWeather: () => ipcRenderer.invoke("get-weather"),
   setSettings: (patch) => ipcRenderer.invoke("set-settings", patch),

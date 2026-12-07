@@ -3,6 +3,7 @@ import setupNotifications from "./main/notifications";
 import setupScreenshots from "./main/screenshots";
 import setupCovers from "./main/covers";
 import setupObs from "./main/obs";
+import setupArtCache from "./main/artcache";
 "use strict";
 // Island — île façon MacBook pour Windows.
 // Fork allégé de Ripple (https://github.com/TopMyster/Ripple, licence MIT).
@@ -43,6 +44,7 @@ let shelf = null;
 let notifications = null;
 let screenshots = null;
 let covers = null;
+let artCache = null;
 let obs = null;
 let islandRect = null; // zone occupée par l'île dans la fenêtre (envoyée par l'interface)
 let helperReady = false; // les touches volume ne sont interceptées que si le script tourne
@@ -305,12 +307,20 @@ async function findArtworkOnline(track) {
 // Pochette, par ordre de priorité :
 //   1. ton dossier de pochettes perso (pour remplacer ou compléter)
 //   2. celle fournie par Windows (Spotify, navigateur...)
-//   3. celle trouvée en ligne (iTunes, Deezer), seulement si le résultat est sûr
+//   3. celle déjà téléchargée (cache) : affichée tout de suite, sans attendre
+//   4. celle trouvée en ligne (iTunes, Deezer), seulement si le résultat est sûr
+// Chaque pochette trouvée (2 ou 4) est enregistrée dans le cache pour la prochaine fois.
 // Si rien n'est trouvé, le morceau est ajouté à « Pochettes manquantes.txt ».
-const artState = { key: null, local: "", win: "", online: "", onlineFailed: false, track: null };
+const artState = { key: null, local: "", win: "", cached: "", online: "", onlineFailed: false, track: null, saved: false };
+
+function cacheArt(art) {
+  if (!artCache || !art || artState.saved || !artState.track) return;
+  artState.saved = true;
+  artCache.save(artState.track, art);
+}
 
 function emitArt() {
-  const art = artState.local || artState.win || artState.online || "";
+  const art = artState.local || artState.win || artState.cached || artState.online || "";
   const missing = !art && artState.onlineFailed;
   lastArt = {
     type: "art",
@@ -327,9 +337,11 @@ function resetArt(track) {
   artState.key = track?.key || null;
   artState.track = track || null;
   artState.local = track && covers ? covers.get(track) : "";
+  artState.cached = track && artCache && !artState.local ? artCache.get(track) : "";
   artState.win = "";
   artState.online = "";
   artState.onlineFailed = false;
+  artState.saved = false;
   if (artState.local) log(`Pochette perso utilisée : ${covers.fileBase(track)}`);
 }
 
@@ -341,6 +353,7 @@ function onHelperArt(msg) {
   if (msg.art) {
     if (!artState.win) log(`Pochette fournie par Windows (${msg.key.split("|")[0]})`);
     artState.win = msg.art;
+    cacheArt(msg.art);
   }
   emitArt();
 }
@@ -359,7 +372,8 @@ function onStateArt(track) {
   } else if (!artState.track?.title && track.title) {
     artState.track = track;
   }
-  if (artState.local || artState.win || artState.online || artState.onlineFailed) return;
+  // Déjà une pochette (perso, Windows ou cache) : pas besoin de chercher en ligne
+  if (artState.local || artState.win || artState.cached || artState.online || artState.onlineFailed) return;
   const key = track.key;
   const ck = `art|${key}`;
   if (!cache.has(ck)) {
@@ -377,10 +391,11 @@ function onStateArt(track) {
     );
   }
   cache.get(ck).then((art) => {
-    if (artState.key !== key || artState.win || artState.local) return;
+    if (artState.key !== key || artState.win || artState.local || artState.cached) return;
     if (art) {
       if (artState.online !== art) {
         artState.online = art;
+        cacheArt(art);
         emitArt();
       }
     } else if (!artState.onlineFailed) {
@@ -635,9 +650,15 @@ ipcMain.handle("get-status", () => ({
   logPath: logFile(),
   coversDir: coversDir(),
   missingCovers: covers?.missingCount() || 0,
+  cachedCovers: artCache?.count() || 0,
   obs: obs?.state() || null,
 }));
 ipcMain.on("covers-open", () => shell.openPath(covers ? covers.dir() : coversDir()));
+ipcMain.handle("art-cache-clear", () => {
+  const n = artCache?.clear() || 0;
+  log(`Cache des pochettes vidé (${n} images)`);
+  return n;
+});
 // Image glissée sur la pochette vide → enregistrée comme pochette du morceau en cours
 ipcMain.handle("cover-set", (_e, p) => {
   const track = artState.track;
@@ -905,6 +926,7 @@ if (!app.requestSingleInstanceLock()) {
     });
     screenshots = setupScreenshots({ log, onShot: (shot) => win?.webContents.send("screenshot", shot) });
     covers = setupCovers({ getDir: coversDir, names: cleanTrack, log, onChange: onCoversChanged });
+    artCache = setupArtCache({ names: cleanTrack, log });
     obs = setupObs({
       getSettings: () => ({ ...settings, obsPassword: obsPassword() }),
       log,
@@ -914,6 +936,10 @@ if (!app.requestSingleInstanceLock()) {
     });
     obs.restart();
     onCoversChanged(); // pochette perso pour le morceau déjà en cours
+    if (artState.track && !artState.local && !artState.cached) {
+      artState.cached = artCache.get(artState.track);
+      if (artState.cached) emitArt();
+    }
     applyFeatureSettings();
     registerShortcuts();
     applyAutoLaunch();

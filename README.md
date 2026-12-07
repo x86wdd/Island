@@ -36,6 +36,7 @@ Dézippe-le où tu veux et lance `island.exe`.
 - **Pomodoro** dans l'onglet Minuteur, avec « ne pas déranger » pendant la concentration.
 - **Enregistrement OBS** : REC + durée dans l'encoche, pause / arrêt depuis l'île (Réglages → Enregistrement d'écran).
 - **Pochettes perso** : dossier `Images\Island Pochettes`. Les morceaux sans pochette sont listés dans « Pochettes manquantes.txt » ; ajoute « Artiste - Titre.jpg » ou glisse l'image sur la pochette vide de l'île ouverte.
+- **Cache des pochettes** : chaque pochette trouvée est gardée dans `%APPDATA%\Island\Cache pochettes` et s'affiche instantanément les fois suivantes (vidable dans les réglages).
 - **Journal de diagnostic** : `%APPDATA%\Island\island.log` (Réglages → Général, ou clic droit sur l'icône).
 
 ## Structure
