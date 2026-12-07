@@ -30,7 +30,7 @@ interface IAudioEndpointVolume {
 }
 [ComImport, Guid("D666063F-1587-4E43-81F1-B948E807363F"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
 interface IMMDevice {
-  int Activate(ref Guid id, int clsCtx, IntPtr activationParams, out IAudioEndpointVolume aev);
+  int Activate(ref Guid id, int clsCtx, IntPtr activationParams, [MarshalAs(UnmanagedType.IUnknown)] out object obj);
   int OpenPropertyStore(int access, out IntPtr store);
   int GetId([MarshalAs(UnmanagedType.LPWStr)] out string id);
 }
@@ -41,6 +41,26 @@ interface IMMDeviceEnumerator {
 }
 [ComImport, Guid("BCDE0395-E52F-467C-8E3D-C4579291692E")]
 class MMDeviceEnumeratorComObject { }
+
+// Sessions audio : quelles applis ont un flux micro (ou son) ouvert en ce moment
+[ComImport, Guid("77AA99A0-1BD6-484F-8BC7-2C654C9A9B6F"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+interface IAudioSessionManager2 {
+  int f(); int g();
+  int GetSessionEnumerator(out IAudioSessionEnumerator e);
+}
+[ComImport, Guid("E2F5BB11-0570-40CA-ACDD-3AA01277DEE8"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+interface IAudioSessionEnumerator {
+  int GetCount(out int n);
+  int GetSession(int i, out IAudioSessionControl2 s);
+}
+[ComImport, Guid("bfb7ff88-7239-4fc9-8fa2-07c950be9c6d"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+interface IAudioSessionControl2 {
+  int GetState(out int state);
+  int a(); int b(); int c(); int d(); int e(); int f2(); int g2(); int h2();
+  int GetSessionIdentifier([MarshalAs(UnmanagedType.LPWStr)] out string id);
+  int GetSessionInstanceIdentifier([MarshalAs(UnmanagedType.LPWStr)] out string id);
+  int GetProcessId(out uint pid);
+}
 
 public static class IslandNative {
   // flow : 0 = sortie (haut-parleurs), 1 = entree (micro) ; role : 0 = console, 1 = multimedia, 2 = communications
@@ -56,9 +76,10 @@ public static class IslandNative {
   static IAudioEndpointVolume Vol(int flow = 0, int role = 1) {
     int k = flow * 3 + role;
     if (cache[k] != null && (DateTime.UtcNow - cacheAt[k]).TotalMilliseconds < 2000) return cache[k];
-    IAudioEndpointVolume v;
+    object o;
     var id = typeof(IAudioEndpointVolume).GUID;
-    Marshal.ThrowExceptionForHR(Device(flow, role).Activate(ref id, 23, IntPtr.Zero, out v));
+    Marshal.ThrowExceptionForHR(Device(flow, role).Activate(ref id, 23, IntPtr.Zero, out o));
+    var v = (IAudioEndpointVolume)o;
     cache[k] = v; cacheAt[k] = DateTime.UtcNow;
     return v;
   }
@@ -69,6 +90,33 @@ public static class IslandNative {
     try { Vol(1, 2).SetMute(m, Guid.Empty); } catch { }
   }
   [DllImport("user32.dll")] public static extern uint GetClipboardSequenceNumber();
+
+  // Noms des processus qui ont une session audio ACTIVE sur le peripherique par defaut
+  // flow 1 = micro (role 0 console, 2 communications), flow 0 = haut-parleurs
+  public static string ActiveSessions(int flow, int role) {
+    var names = new System.Collections.Generic.List<string>();
+    IMMDevice dev = Device(flow, role);
+    object o;
+    var iid = typeof(IAudioSessionManager2).GUID;
+    Marshal.ThrowExceptionForHR(dev.Activate(ref iid, 23, IntPtr.Zero, out o));
+    var mgr = (IAudioSessionManager2)o;
+    IAudioSessionEnumerator en;
+    Marshal.ThrowExceptionForHR(mgr.GetSessionEnumerator(out en));
+    int n; en.GetCount(out n);
+    for (int i = 0; i < n; i++) {
+      IAudioSessionControl2 sc;
+      if (en.GetSession(i, out sc) != 0 || sc == null) continue;
+      int state; sc.GetState(out state);
+      uint pid; sc.GetProcessId(out pid);
+      if (state == 1 && pid != 0) {
+        try {
+          string name = System.Diagnostics.Process.GetProcessById((int)pid).ProcessName;
+          if (!names.Contains(name)) names.Add(name);
+        } catch { }
+      }
+    }
+    return string.Join(",", names.ToArray());
+  }
   public static float GetVolume() { float v; Vol().GetMasterVolumeLevelScalar(out v); return v; }
   public static void SetVolume(float v) {
     if (v < 0) v = 0; if (v > 1) v = 1;
@@ -407,6 +455,9 @@ $artKey = $null; $artValue = $null; $artChecks = @()
 $lastSys = ''
 $script:tick = 0
 $script:micUsers = @()
+$script:micSince = @{}
+$script:lastMicSig = ''
+$script:sessErr = $false
 $script:camUsers = @()
 
 $script:lastProps = $null
@@ -439,8 +490,34 @@ while ($true) {
   $clip = 0
   try { $clip = [IslandNative]::GetClipboardSequenceNumber() } catch { }
   if ($t % 5 -eq 1) {
-    $script:micUsers = Get-CapabilityUsers 'microphone'
-    $script:camUsers = Get-CapabilityUsers 'webcam'
+    $reg = @(Get-CapabilityUsers 'microphone')
+    # Deuxieme source : sessions micro actives (console + communications)
+    $live = @()
+    foreach ($role in 0, 2) {
+      try {
+        $names = [IslandNative]::ActiveSessions(1, $role)
+        if ($names) { $live += ($names -split ',') }
+      } catch {
+        if (-not $script:sessErr) { $script:sessErr = $true; Log "Sessions micro illisibles : $($_.Exception.Message)" }
+      }
+    }
+    $list = @($reg)
+    foreach ($name in ($live | Select-Object -Unique)) {
+      if (-not ($list | Where-Object { $_.app -eq $name })) {
+        if (-not $script:micSince.ContainsKey($name)) { $script:micSince[$name] = [math]::Round(([DateTime]::UtcNow - $epoch).TotalMilliseconds) }
+        $list += @{ app = $name; since = $script:micSince[$name] }
+      }
+    }
+    foreach ($k in @($script:micSince.Keys)) { if ($live -notcontains $k) { $script:micSince.Remove($k) } }
+    $script:micUsers = $list
+    $script:camUsers = @(Get-CapabilityUsers 'webcam')
+    # Journal : qui utilise le micro (pour diagnostiquer la detection des appels)
+    $micSig = (($script:micUsers | ForEach-Object { $_.app }) | Sort-Object) -join ', '
+    if ($micSig -ne $script:lastMicSig) {
+      $script:lastMicSig = $micSig
+      if ($micSig) { Log "Micro utilise par : $micSig (registre : $((($reg | ForEach-Object { $_.app }) -join ', ')) / sessions : $((($live | Select-Object -Unique) -join ', ')))" }
+      else { Log 'Micro libere' }
+    }
   }
   if ($t % 8 -eq 1 -or $force) { $script:outputName = Get-OutputName }
   $sysSig = "$vol|$muted|$($script:outputName)|$fs|$micMuted|$clip|" +
