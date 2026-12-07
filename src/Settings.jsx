@@ -230,8 +230,12 @@ export default function Settings() {
           <Toggle value={settings.onlineArtwork} onChange={(v) => set({ onlineArtwork: v })} />
         </Row>
         <Row
-          label="Pochettes déjà téléchargées"
-          hint={`${status?.cachedCovers ?? 0} en cache · affichées tout de suite les fois suivantes`}
+          label="Pochettes en cache (par album)"
+          hint={
+            status?.cachedCovers
+              ? `${status.cachedCovers.images} images · ${status.cachedCovers.albums} albums · ${status.cachedCovers.tracks} titres prêts`
+              : "Affichées tout de suite les fois suivantes"
+          }
         >
           <button
             className="secondary"

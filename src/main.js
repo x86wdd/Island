@@ -274,9 +274,46 @@ const close = (a, b) => {
   return !!a && !!b && (a === b || a.startsWith(b) || b.startsWith(a));
 };
 
+// Album connu (Spotify, Deezer, Apple Music...) : on cherche la pochette de l'ALBUM,
+// plus fiable qu'une recherche par titre (évite la pochette d'un single ou d'une compil).
+async function findAlbumOnline(artist, album) {
+  if (!artist || !album) return null;
+  const q = encodeURIComponent(`${artist} ${album}`);
+  try {
+    const it = await getJson(`https://itunes.apple.com/search?term=${q}&entity=album&limit=15&country=FR`);
+    const hit = (it.results || []).find((r) => close(r.artistName, artist) && close(r.collectionName, album));
+    if (hit?.artworkUrl100) {
+      log(`Pochette d'album en ligne (iTunes) : ${hit.artistName} – ${hit.collectionName}`);
+      return {
+        art: await toDataUrl(hit.artworkUrl100.replace("100x100bb", "600x600bb")),
+        itunesId: hit.collectionId,
+      };
+    }
+  } catch (e) {
+    log(`iTunes (album) : ${e.message}`);
+  }
+  try {
+    const dq = encodeURIComponent(`artist:"${artist}" album:"${album}"`);
+    const dz = await getJson(`https://api.deezer.com/search/album?q=${dq}&limit=15`);
+    const hit = (dz.data || []).find((r) => close(r.artist?.name, artist) && close(r.title, album));
+    const url = hit?.cover_xl || hit?.cover_big;
+    if (url) {
+      log(`Pochette d'album en ligne (Deezer) : ${hit.artist.name} – ${hit.title}`);
+      return { art: await toDataUrl(url), deezerId: hit.id };
+    }
+  } catch (e) {
+    log(`Deezer (album) : ${e.message}`);
+  }
+  return null;
+}
+
 async function findArtworkOnline(track) {
   const { title, artist } = cleanTrack(track);
   if (!title || !artist) return "";
+  if (track.album && norm(track.album) !== norm(title)) {
+    const hit = await findAlbumOnline(artist, track.album);
+    if (hit?.art) return hit.art;
+  }
   const q = encodeURIComponent(`${artist} ${title}`);
   try {
     const it = await getJson(`https://itunes.apple.com/search?term=${q}&entity=song&limit=15&country=FR`);
@@ -304,6 +341,54 @@ async function findArtworkOnline(track) {
   return "";
 }
 
+// Précharge tous les titres de l'album : ils pointeront vers la même pochette.
+// Une seule fois par album (titres récupérés sur iTunes, sinon Deezer).
+const preloading = new Set();
+async function preloadAlbum(track) {
+  if (!artCache || !track?.album) return;
+  const { artist } = cleanTrack(track);
+  const album = track.album;
+  const id = `${norm(artist)}|${norm(album)}`;
+  if (!artist || preloading.has(id) || artCache.isPreloaded(artist, album) || !artCache.hasAlbum(artist, album)) return;
+  preloading.add(id);
+  try {
+    let titles = [];
+    try {
+      const q = encodeURIComponent(`${artist} ${album}`);
+      const it = await getJson(`https://itunes.apple.com/search?term=${q}&entity=album&limit=15&country=FR`);
+      const hit = (it.results || []).find((r) => close(r.artistName, artist) && close(r.collectionName, album));
+      if (hit) {
+        const list = await getJson(`https://itunes.apple.com/lookup?id=${hit.collectionId}&entity=song&country=FR`);
+        titles = (list.results || []).filter((r) => r.wrapperType === "track").map((r) => r.trackName);
+      }
+    } catch (e) {
+      log(`Titres de l'album (iTunes) : ${e.message}`);
+    }
+    if (!titles.length) {
+      try {
+        const dq = encodeURIComponent(`artist:"${artist}" album:"${album}"`);
+        const dz = await getJson(`https://api.deezer.com/search/album?q=${dq}&limit=15`);
+        const hit = (dz.data || []).find((r) => close(r.artist?.name, artist) && close(r.title, album));
+        if (hit) {
+          const list = await getJson(`https://api.deezer.com/album/${hit.id}/tracks?limit=100`);
+          titles = (list.data || []).map((r) => r.title);
+        }
+      } catch (e) {
+        log(`Titres de l'album (Deezer) : ${e.message}`);
+      }
+    }
+    if (titles.length) {
+      const n = artCache.linkAlbumTracks(artist, album, titles);
+      log(`Album « ${album} » : ${titles.length} titres, ${n} préchargés avec la même pochette`);
+    } else {
+      artCache.linkAlbumTracks(artist, album, []); // on ne réessaie pas à chaque écoute
+      log(`Album « ${album} » : liste des titres introuvable, pochette gardée pour l'album`);
+    }
+  } finally {
+    preloading.delete(id);
+  }
+}
+
 // Pochette, par ordre de priorité :
 //   1. ton dossier de pochettes perso (pour remplacer ou compléter)
 //   2. celle fournie par Windows (Spotify, navigateur...)
@@ -316,7 +401,10 @@ const artState = { key: null, local: "", win: "", cached: "", online: "", online
 function cacheArt(art) {
   if (!artCache || !art || artState.saved || !artState.track) return;
   artState.saved = true;
-  artCache.save(artState.track, art);
+  const track = artState.track;
+  artCache.save(track, art);
+  // Album connu : on précharge tous ses titres avec cette même pochette
+  if (track.album) preloadAlbum(track).catch((e) => log(`Préchargement de l'album : ${e.message}`));
 }
 
 function emitArt() {
@@ -342,6 +430,7 @@ function resetArt(track) {
   artState.online = "";
   artState.onlineFailed = false;
   artState.saved = false;
+  artState.full = Boolean(track && "album" in track); // morceau complet (venant de l'état, avec l'album)
   if (artState.local) log(`Pochette perso utilisée : ${covers.fileBase(track)}`);
 }
 
@@ -353,7 +442,8 @@ function onHelperArt(msg) {
   if (msg.art) {
     if (!artState.win) log(`Pochette fournie par Windows (${msg.key.split("|")[0]})`);
     artState.win = msg.art;
-    cacheArt(msg.art);
+    // On attend d'avoir le morceau complet (avec l'album) pour l'enregistrer
+    if (artState.full) cacheArt(msg.art);
   }
   emitArt();
 }
@@ -369,9 +459,19 @@ function onStateArt(track) {
   if (track.key !== artState.key) {
     resetArt(track);
     emitArt();
-  } else if (!artState.track?.title && track.title) {
+  } else if (!artState.full) {
+    // Le morceau complet (avec l'album) arrive après la pochette : on le garde,
+    // et on vérifie le cache de l'album s'il n'y avait rien pour le titre seul
     artState.track = track;
+    artState.full = true;
+    if (!artState.cached && !artState.local && artCache) {
+      artState.cached = artCache.get(track);
+      if (artState.cached) emitArt();
+    }
+    if (artState.win) cacheArt(artState.win);
   }
+  // Pochette déjà en cache mais album pas encore préchargé (ancien cache)
+  if (artState.cached && track.album && artCache) preloadAlbum(track).catch(() => {});
   // Déjà une pochette (perso, Windows ou cache) : pas besoin de chercher en ligne
   if (artState.local || artState.win || artState.cached || artState.online || artState.onlineFailed) return;
   const key = track.key;
